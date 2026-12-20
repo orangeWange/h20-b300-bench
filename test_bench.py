@@ -46,6 +46,9 @@ def fake_execute(cmd, folder, ids, timeout):
 
 class Tests(unittest.TestCase):
     def setUp(self):
+        offline = patch.dict(b.os.environ, HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0")
+        offline.start()
+        self.addCleanup(offline.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.out = Path(temp.name)
@@ -149,6 +152,64 @@ class Tests(unittest.TestCase):
             files[2].lfs.sha256 = "0" * 64
             with self.assertRaises(RuntimeError):
                 b.download(self.out / "second", ["8B"])
+
+    def test_download_without_hub_package(self):
+        source = self.models["8B"]
+        files = []
+        for path in source.iterdir():
+            files.append(dict(rfilename=path.name, size=path.stat().st_size,
+                              lfs={"sha256": b.sha256(path)} if path.suffix == ".safetensors" else None))
+        files.append(dict(rfilename="../unexpected.py", size=12))
+        prefix = "https://huggingface.co/Qwen/Qwen3-8B/resolve/" + "b"*40 + "/"
+        def respond(url, offset=0):
+            if url == "https://huggingface.co/api/models/Qwen/Qwen3-8B?blobs=true":
+                return io.BytesIO(json.dumps(dict(sha="b"*40, siblings=files)).encode())
+            self.assertTrue(url.startswith(prefix))
+            filename = url[len(prefix):]
+            self.assertIn(filename, ("config.json", "tokenizer.json", "model.safetensors"))
+            data = io.BytesIO((source / filename).read_bytes())
+            data.status = 200
+            return data
+        dest = self.out / "stdlib"
+        with patch.dict(b.sys.modules, huggingface_hub=None), patch.object(b, "find_model", return_value=None), \
+                patch.object(b, "hub_open", side_effect=respond), \
+                patch.object(b.shutil, "disk_usage", return_value=SimpleNamespace(free=9 << 30)):
+            b.download(dest, ["8B"])
+            self.assertTrue(b.valid_model(dest / "Qwen3-8B", "8B"))
+
+    def test_range_and_restart(self):
+        file = SimpleNamespace(rfilename="model.safetensors", size=6, lfs=True)
+        for status, payload in [(206, b"def"), (200, b"abcdef")]:
+            dest = self.out / str(status)
+            dest.mkdir()
+            (dest / "model.safetensors.part").write_bytes(b"abc")
+            data = io.BytesIO(payload)
+            data.status, data.headers = status, {"Content-Range": "bytes 3-5/6"}
+            with patch.object(b, "hub_open", return_value=data) as fetch:
+                path = b.fetch_file("Qwen3-8B", "a"*40, dest, file)
+                self.assertEqual(fetch.call_args.args[1], 3)
+                self.assertEqual(path.read_bytes(), b"abcdef")
+
+    def test_bad_range_retains_partial(self):
+        file = SimpleNamespace(rfilename="model.safetensors", size=6, lfs=True)
+        tmp = self.out / "model.safetensors.part"
+        tmp.write_bytes(b"abc")
+        response = io.BytesIO(b"ef")
+        response.status, response.headers = 206, {"Content-Range": "bytes 4-5/6"}
+        with patch.object(b, "hub_open", return_value=response), self.assertRaises(RuntimeError):
+            b.fetch_file("Qwen3-8B", "a"*40, self.out, file)
+        self.assertEqual(tmp.read_bytes(), b"abc")
+
+    def test_offline_mode(self):
+        with patch.dict(b.os.environ, HF_HUB_OFFLINE="1"), patch.object(b, "find_model", return_value=None), \
+                patch.object(b, "hub_open") as fetch, self.assertRaisesRegex(RuntimeError, "离线"):
+            b.download(self.out, ["8B"])
+        fetch.assert_not_called()
+
+    def test_redirect_restrictions(self):
+        for url in ("http://huggingface.co/file", "https://hf.co.example.org/file", "https://localhost"):
+            with self.assertRaises(RuntimeError):
+                b.HubRedirect().redirect_request(None, None, 302, "", {}, url)
 
     def test_subprocess_isolation(self):
         with patch.object(b, "inspect_cards", return_value=[dict(uid="GPU-a", ready=True)]):

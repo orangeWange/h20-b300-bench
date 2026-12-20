@@ -19,13 +19,13 @@ export H20_MODELS=/data/weights
 python3 bench.py check
 ~~~
 
-**2. 仅当缺模型且所在环境允许访问 Hugging Face 时下载。** 完整权重约 110 GB，建议至少准备 125 GB 可用空间。下载会使用已安装的 huggingface_hub，默认保存到当前目录的 models 下。已有模型会跳过。
+**2. 仅当缺模型且所在环境允许访问 Hugging Face 时下载。** 完整权重约 113 GB，建议至少准备 125 GB 可用空间。默认保存到当前目录的 models 下。已有模型会跳过。若环境中没有 huggingface_hub，脚本自动使用 Python 标准库通过 HTTPS 下载，无需 pip 安装。此功能仅用于准备模型，实测仍需兼容的 SGLang 和 PyTorch。
 
 ~~~bash
 python3 bench.py download
 ~~~
 
-只补一款可用 `python3 bench.py download --sizes 8B`。下载源限定为 huggingface.co 上 Qwen 组织的 Qwen3-0.6B、8B、14B 和 32B。按查询到的提交下载配置、分词器和 safetensors，禁用隐式令牌，核对权重 SHA-256。中断后重试同一命令。网络策略不允许时，可让管理员准备模型目录，跳过此步。
+只补一款可用 `python3 bench.py download --sizes 8B`。下载源限定为 huggingface.co 上 Qwen 组织的 Qwen3-0.6B、8B、14B 和 32B。按查询到的提交下载配置、分词器和 safetensors，禁用隐式令牌，核对权重 SHA-256。标准库模式只接受 Hugging Face 官方域名及其 hf.co 分发域名的 HTTPS 跳转。中断后重试同一命令，若同一版本的权重支持分段请求，就从暂存文件继续下载。若设置了 HF_HUB_OFFLINE 或 TRANSFORMERS_OFFLINE，脚本会遵守离线设置。网络策略不允许时，可让管理员准备模型目录，跳过此步。
 
 **3. 跑测试。** 先确认有权使用当前可见的卡。完整计划需要 8 张空闲 H20。只分到少量卡也可执行，超过可用卡数的项目会跳过。
 

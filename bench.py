@@ -19,6 +19,10 @@ import subprocess as sp
 import sys
 import tempfile
 import uuid
+from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 # Qwen3 dense: hidden size, number of transformer blocks
 SIZES = {"0.6B": (1024, 28), "8B": (4096, 36), "14B": (5120, 40), "32B": (5120, 64)}
@@ -187,14 +191,92 @@ def sha256(path):
     return h.hexdigest()
 
 
+class HubRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urlsplit(newurl)
+        host = parts.hostname or ""
+        if (parts.scheme != "https" or parts.port not in (None, 443) or parts.username is not None
+                or not any(host == domain or host.endswith("." + domain)
+                           for domain in ("huggingface.co", "hf.co"))):
+            raise RuntimeError("拒绝跳转到未经允许的模型下载地址")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def hub_open(url, offset=0):
+    headers = {"Accept-Encoding": "identity", "User-Agent": "h20-bench/1.0"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    try:
+        return build_opener(HubRedirect()).open(Request(url, headers=headers), timeout=60)
+    except HTTPError as e:
+        raise RuntimeError(f"Hugging Face 下载返回 HTTP {e.code}，请核对网络许可或使用本地模型") from e
+    except (URLError, TimeoutError) as e:
+        raise RuntimeError("无法连接 Hugging Face，请检查网络与证书或使用本地模型") from e
+
+
+def hub_info(name):
+    with hub_open(f"https://huggingface.co/api/models/Qwen/{name}?blobs=true") as response:
+        meta = json.load(response)
+    files = []
+    for item in meta["siblings"]:
+        digest = (item.get("lfs") or {}).get("sha256")
+        if digest and not re.fullmatch("[0-9a-f]{64}", digest):
+            raise RuntimeError("模型元数据的 SHA-256 无效")
+        files.append(SimpleNamespace(rfilename=item["rfilename"], size=item["size"],
+                                     lfs=SimpleNamespace(sha256=digest) if digest else None))
+    return SimpleNamespace(sha=meta["sha"], siblings=files)
+
+
+def fetch_file(name, revision, dest, file):
+    # Only called for allowlisted file names and an immutable revision.
+    path = dest / file.rfilename
+    if path.is_file() and path.stat().st_size == file.size:
+        return path
+    tmp = dest / (file.rfilename + ".part")
+    offset = tmp.stat().st_size if tmp.exists() and file.lfs else 0
+    if offset >= file.size:
+        offset = 0
+    url = f"https://huggingface.co/Qwen/{name}/resolve/{revision}/{file.rfilename}"
+    with hub_open(url, offset) as response:
+        if response.status == 200:
+            offset = 0  # Server ignored Range. Restart instead of appending twice.
+        elif response.status != 206 or response.headers.get("Content-Range") != (
+                f"bytes {offset}-{file.size - 1}/{file.size}"):
+            raise RuntimeError("分段响应与请求不一致，未追加数据")
+        print(f"{file.rfilename}  {offset / 1e6:.1f} / {file.size / 1e6:.1f} MB", flush=True)
+        with tmp.open("ab" if offset else "wb") as output:
+            while offset < file.size:
+                block = response.read(min(4 << 20, file.size - offset))
+                if not block:
+                    raise RuntimeError("下载提前结束，请重新执行原命令续传")
+                output.write(block)
+                offset += len(block)
+                if offset // (256 << 20) != (offset - len(block)) // (256 << 20):
+                    print(f"  {offset / file.size:.1%}", flush=True)
+            if response.read(1):
+                raise RuntimeError("响应超出预期大小")
+    tmp.replace(path)
+    return path
+
+
 def download(root, sizes):
     missing = [s for s in sizes if not find_model(root, s)]
     if not missing:
         print("本地模型已齐，无需下载")
         return
-    from huggingface_hub import HfApi, hf_hub_download
-    endpoint = "https://huggingface.co"
-    api = HfApi(endpoint=endpoint, token=False)
+    if any(os.getenv(k, "").upper() in ("1", "ON", "TRUE", "YES")
+           for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")):
+        raise RuntimeError("环境处于离线模式，请使用 --models 指向本地模型目录")
+    try:
+        from huggingface_hub import HfApi, hf_hub_download
+    except ModuleNotFoundError as e:
+        if e.name != "huggingface_hub":
+            raise
+        api = None
+        print("未安装 huggingface_hub，改用 Python 标准库通过 HTTPS 下载，无需安装依赖。")
+    else:
+        endpoint = "https://huggingface.co"
+        api = HfApi(endpoint=endpoint, token=False)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.geteuid() == 0 and (root.is_symlink() or root.stat().st_uid != 0 or root.stat().st_mode & 0o022):
         raise ValueError("root 下载请用 --models 指定 root 拥有、其他用户不可写的非链接目录")
@@ -203,7 +285,8 @@ def download(root, sizes):
         target = root / name
         if target.exists() or target.is_symlink():
             raise RuntimeError(f"{target} 已存在但校验未通过，换一个 --models 目录以免覆盖")
-        info = api.model_info("Qwen/" + name, files_metadata=True, token=False)
+        info = (api.model_info("Qwen/" + name, files_metadata=True, token=False)
+                if api is not None else hub_info(name))
         if not re.fullmatch("[a-f0-9]{40}", info.sha):
             raise RuntimeError("无法固定模型版本")
         dest = root / f".{name}-{info.sha}.partial"
@@ -216,22 +299,36 @@ def download(root, sizes):
             r"model(?:-\d+-of-\d+)?\.safetensors|model\.safetensors\.index\.json|"
             r"(?:config|generation_config|tokenizer|tokenizer_config|vocab|special_tokens_map)\.json|merges\.txt",
             f.rfilename)]
-        need = sum(f.size for f in files if not (dest / f.rfilename).is_file()
-                   or (dest / f.rfilename).stat().st_size != f.size)
+        need = 0
+        for f in files:
+            if type(f.size) is not int or f.size <= 0:
+                raise RuntimeError("模型元数据中的文件大小无效")
+            existing = dest / f.rfilename
+            if existing.is_file() and existing.stat().st_size == f.size:
+                continue
+            partial = dest / (f.rfilename + ".part")
+            have = partial.stat().st_size if api is None and f.lfs and partial.exists() else 0
+            need += f.size - have if have < f.size else f.size
         print(f"{name} @ {info.sha} 预计还需 {need / 1e9:.2f} GB", flush=True)
         if shutil.disk_usage(root).free < need + (5 << 30):
             raise RuntimeError("磁盘不足，需额外保留 5 GiB")
         for f in files:
             if f.rfilename.endswith(".safetensors") and not f.lfs:
                 raise RuntimeError("没有可核对的权重 SHA-256")
-            path = Path(hf_hub_download("Qwen/" + name, f.rfilename, revision=info.sha,
-                                        local_dir=dest, endpoint=endpoint, token=False))
+            if api is None:
+                path = fetch_file(name, info.sha, dest, f)
+            else:
+                path = Path(hf_hub_download("Qwen/" + name, f.rfilename, revision=info.sha,
+                                            local_dir=dest, endpoint=endpoint, token=False))
             if path.stat().st_size != f.size or (f.lfs and sha256(path) != f.lfs.sha256):
+                if api is None:
+                    path.replace(dest / (f.rfilename + ".invalid"))
                 raise RuntimeError("模型文件校验失败 " + f.rfilename)
         if not valid_model(dest, size):
             raise RuntimeError("下载内容不符合 Qwen3 BF16 格式")
         (dest / ".revision").write_text(info.sha)
         dest.rename(target)
+        print(f"{name} 已校验并保存到 {target}", flush=True)
 
 
 def versions():
