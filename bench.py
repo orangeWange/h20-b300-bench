@@ -196,6 +196,8 @@ def download(root, sizes):
     endpoint = "https://huggingface.co"
     api = HfApi(endpoint=endpoint, token=False)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.geteuid() == 0 and (root.is_symlink() or root.stat().st_uid != 0 or root.stat().st_mode & 0o022):
+        raise ValueError("root 下载请用 --models 指定 root 拥有、其他用户不可写的非链接目录")
     for size in missing:
         name = f"Qwen3-{size}"
         target = root / name
@@ -274,6 +276,8 @@ def probe(root):
         print("Qwen3-" + s, p or "缺失或格式不符")
     if not all(paths.values()):
         print("已有模型请指定 --models，允许联网时可单独运行 python3 bench.py download")
+        if os.geteuid() == 0:
+            print("当前为 root，若获准使用该身份，下载和实测命令需各加 --allow-root")
     tools = {name: shutil.which(name) for name in TOOLS}
     if os.getenv("MAMF_PATH"):
         mamf = Path(os.environ["MAMF_PATH"])
@@ -569,6 +573,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", nargs="?", default="check",
                         choices=["check", "plan", "download", "run", "analyze"])
+    parser.add_argument("--allow-root", action="store_true",
+                        help="仅在已获准的受控环境中，允许当前 root 用户执行本次操作，不会提权")
     parser.add_argument("--models", type=Path, default=Path(os.getenv("H20_MODELS", "models")), help="模型父目录")
     parser.add_argument("--sizes", choices=SIZES, nargs="+", default=list(SIZES), help="只下载这些型号")
     parser.add_argument("--out", type=Path, default=Path("results"), help="本地结果目录，可续跑")
@@ -595,7 +601,10 @@ def main():
         print("基础条件齐全" if ok else "部分条件缺失，run 只执行满足条件的项目")
         return 0 if ok else 2
     if os.geteuid() == 0:
-        raise ValueError("请使用普通用户执行下载、测量和复检")
+        if not args.allow_root:
+            raise ValueError("当前用户是 root。建议使用普通用户。若已获准在受控环境以 root 运行，"
+                             "请在本次命令末尾加 --allow-root")
+        print("注意：当前以 root 身份运行，请仅使用可信的程序、模型与私有工作目录。", file=sys.stderr)
     if args.action == "download":
         download(args.models, args.sizes)
         return 0

@@ -41,6 +41,19 @@ cat results/report.md
 
 中断后在同一环境、同一目录重新执行原命令。已完成及已降级的点会保留。要重新测量、变更 GPU 分配、升级软件或调整测点，请换新目录，例如 `python3 bench.py run --out results-new`。每点独立加载模型并预热，耗时取决于存储和 Graph 捕获速度，单项超时默认 1800 秒，可用 --timeout 调整。
 
+## 在受控容器内使用 root
+
+如果 `id -u` 输出 0，当前用户就是 root。优先用普通账号。只有在管理员允许使用 root 的受控环境里，才为每次操作单独附加 --allow-root。它不会调用 sudo、切换用户或修改系统权限。通过此开关运行的依赖和外部脚本同样具有 root 权限，务必使用可信的 Python 环境、工具、模型和私有工作目录。请勿在共享可写目录运行。
+
+~~~bash
+python3 bench.py check
+df -h .
+python3 bench.py download --allow-root
+python3 bench.py run --allow-root
+~~~
+
+仅下载 8B 可使用 `python3 bench.py download --sizes 8B --allow-root`。下载目录必须由 root 拥有，不能是符号链接或允许其他用户写入。结果目录仍须为当前用户私有。若遇到目录权限错误，请指定新的私有路径，切勿放宽共享目录权限。后续如需以普通用户运行，优先从一开始就用同一账号下载，避免模型目录无法访问。
+
 ## 常用操作
 
 ~~~bash

@@ -56,6 +56,37 @@ class Tests(unittest.TestCase):
         self.env = (dict(cards=[], torch="test", sglang="test", sglang_commit="unknown"),
                     list("abcdefgh"), self.models, {x: x for x in b.TOOLS}, self.flags)
 
+    def invoke(self, uid, *args):
+        with patch.object(b.os, "geteuid", return_value=uid), \
+                patch.object(b.sys, "argv", ["bench.py", *args]), \
+                patch.object(b.os, "umask"), contextlib.redirect_stderr(io.StringIO()):
+            return b.main()
+
+    def test_root_requires_opt_in(self):
+        with patch.object(b, "download") as download:
+            for action in ("download", "run", "analyze"):
+                with self.assertRaisesRegex(ValueError, "--allow-root"):
+                    self.invoke(0, action)
+            download.assert_not_called()
+
+    def test_download_as_container_root_or_regular_user(self):
+        with patch.object(b, "download") as download:
+            for uid, flags in [(0, ["--allow-root"]), (1000, [])]:
+                with self.subTest(uid=uid):
+                    self.assertEqual(self.invoke(uid, "download", "--models", str(self.out),
+                                                 "--sizes", "8B", *flags), 0)
+                    download.assert_called_once_with(self.out, ["8B"])
+                    download.reset_mock()
+
+    def test_root_does_not_override_output_permissions(self):
+        with patch.object(b, "run") as run:
+            public = self.out / "shared"
+            public.mkdir()
+            public.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "私有目录"):
+                self.invoke(0, "run", "--allow-root", "--out", str(public))
+            run.assert_not_called()
+
     def test_matrix(self):
         points = b.plan()
         self.assertEqual(len(points), 32)
