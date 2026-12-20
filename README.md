@@ -2,7 +2,35 @@
 
 在 Linux 上检查空闲 H20，运行 NCCL、带宽、BF16 矩阵乘和 SGLang 静态批次测试。当前版本只对 H20 启动负载。脚本自带中文进度、逐点日志和断点续跑。
 
-## 第一次使用
+## 可选：在独立数据盘部署 SGLang
+
+若已有适用的 SGLang 环境，直接按下文使用 bench.py。若需要新环境，可使用 setup_h20.py。它面向 Linux x86_64、CPython 3.11.6 至 3.11.x、glibc 2.38 及以上，要求标准库 venv、ensurepip、可执行的独立数据盘和允许访问的软件源。请使用获准的普通用户。只有获准以 root 工作时才在每条命令后加 --allow-root。虚拟环境不会降低进程权限。
+
+先按交付的固定版本和 SHA-256 校验脚本。把下方示例挂载点换成实际路径，每次新开终端都要重新设置 H20_DISK，也可以在每条命令中用 --disk 指定。安装命令会优先复用同目录下校验通过的 bench.py，否则从该仓库按固定版本下载并校验。
+
+~~~bash
+export H20_DISK=/mnt/your-data-disk
+python3 -I -B -S setup_h20.py install
+~~~
+
+安装在数据盘的 h20-bench-用户数字ID 私有子目录，模型、临时目录、下载缓存、日志和默认结果也放在该目录中。pip 25.3 和 206 个包按版本及官方 wheel 的 SHA-256 锁定，包含 SGLang 1.0.1 和 PyTorch 2.15.0。安装包约 4.1 GB，脚本要求预留 35 GiB。网络中断可重跑，已下载的完整安装包保留。若软件源缺包或证书错误，请使用管理员批准的软件源。脚本会重设子进程 HOME，原用户目录中的 pip 配置可能不再生效。
+
+安装后自动检查包依赖，在空闲卡上检查 CUDA、BF16 和 model_batch 的命令行参数。不会下载权重、启动基准、操作 Docker 或安装 A1、A2 的外部工具。成功后再分步运行以下命令。全量权重另需约 113 GB。
+
+~~~bash
+# 重新检查环境
+python3 -I -B -S setup_h20.py check
+# 先用 8B 模型测一组，输出到数据盘上的 trial-b2
+python3 -I -B -S setup_h20.py download --sizes 8B
+python3 -I -B -S setup_h20.py run --only B2 --out trial-b2
+# 补齐其他模型并跑 B1–B7
+python3 -I -B -S setup_h20.py download
+python3 -I -B -S setup_h20.py run --only B1 B2 B3 B4 B5 B6 B7
+~~~
+
+部署后继续用 setup_h20.py 调用上述命令，确保使用相同虚拟环境、缓存和工作目录。实测前确认 GPU 分配，若环境已安装但所有卡忙碌，可等卡空闲再执行 check。若需补测 A 组，先单独准备获批准的微基准工具，再执行 run --only A1 A2 --out results-hw。
+
+## 直接使用 bench.py
 
 在调度器分配给你的 GPU 作业内，或已获准独占的机器上，使用普通用户和已批准的 Python 环境。建议 Python 3.10 以上。只需下载本仓库的 **bench.py**，按交付的固定提交和 SHA-256 校验后进入脚本目录。请勿把网络响应直接交给解释器。
 
