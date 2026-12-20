@@ -1,0 +1,195 @@
+"""Offline tests. No network, real weights or GPU required."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+import bench as b
+
+
+def fake_model(root, size):
+    path = root / ("Qwen3-" + size)
+    path.mkdir()
+    hidden, layers = b.SIZES[size]
+    b.save(path / "config.json", dict(model_type="qwen3", hidden_size=hidden,
+                                    num_hidden_layers=layers, max_position_embeddings=40960))
+    b.save(path / "tokenizer.json", {})
+    meta = json.dumps({"x": dict(dtype="BF16", data_offsets=[0, 2])}).encode()
+    (path / "model.safetensors").write_bytes(len(meta).to_bytes(8, "little") + meta + b"ab")
+    return path
+
+
+def fake_execute(cmd, folder, ids, timeout):
+    (folder / "log.txt").write_text("simulated")
+    if "--run-name" not in cmd:
+        if "-g" in cmd:
+            assert len(ids) == int(cmd[cmd.index("-g") + 1])
+            assert cmd[-1] == "bfloat16"
+        return 0, "1073741824 536870912 bfloat16 sum"
+    def get(flag):
+        return cmd[cmd.index(flag) + 1]
+    name = get("--run-name")
+    assert int(get("--tp-size")) == len(ids)
+    assert get("--dtype") == "bfloat16" and get("--kv-cache-dtype") == "auto"
+    assert all(flag in cmd for flag in b.DISABLE) == name.startswith("B5")
+    assert ("--json-model-override-args" in cmd) == (get("--input-len") == "65536")
+    if name == "B6_H20_32B_tp1_on_b32_l1024":
+        return 0, "skipping (32, 1024, 64) due to max batch size limit"
+    row = dict(run_name=name, batch_size=int(get("--batch-size")), input_len=int(get("--input-len")),
+               output_len=int(get("--output-len")), prefill_latency=0.012, median_decode_latency=0.003)
+    Path(get("--result-filename")).write_text(json.dumps(row) + "\n")
+    return 0, "capture batch size [1, 32]"
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name)
+        self.models = {s: fake_model(self.out, s) for s in b.SIZES}
+        self.flags = {"--tp-size", "--json-model-override-args", *b.DISABLE}
+        self.args = SimpleNamespace(extra=False, models=self.out, timeout=10,
+                                    only={p.section for p in b.plan()} | {"A1", "A2"})
+        self.env = (dict(cards=[], torch="test", sglang="test", sglang_commit="unknown"),
+                    list("abcdefgh"), self.models, {x: x for x in b.TOOLS}, self.flags)
+
+    def test_matrix(self):
+        points = b.plan()
+        self.assertEqual(len(points), 32)
+        self.assertEqual(len({p.name for p in points}), 32)
+        self.assertEqual(len(b.plan(True)), 37)
+        self.assertEqual([(p.bs, p.length) for p in points if p.section == "B3"],
+                         [(16, 128), (8, 256), (2, 1024), (1, 2048)])
+        self.assertEqual(sum(p.bs == 1 and p.length == 2048 for p in points), 2)
+
+    def test_all_and_resume(self):
+        with patch.object(b, "probe", return_value=self.env), \
+                patch.object(b, "execute", side_effect=fake_execute) as runner, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(b.run(self.args, self.out), 2)
+            self.assertEqual(runner.call_count, 38)
+            state = b.read(self.out / "state.json")
+            self.assertEqual(len(state), 37)
+            self.assertEqual(sum(x["status"] == "完成" for x in state.values()), 36)
+            retry = state["B6_H20_32B_tp1_on_b32_l1024"]
+            self.assertEqual(retry["status"], "降级")
+            self.assertEqual(retry["row"]["batch_size"], 16)
+            self.assertEqual(len(list(self.out.glob("*.jsonl"))), 9)
+            self.assertEqual(sum(len(x.read_text().splitlines()) for x in self.out.glob("*.jsonl")), 32)
+            b.run(self.args, self.out)
+            self.assertEqual(runner.call_count, 38)
+            self.args.extra = True
+            with self.assertRaises(RuntimeError):
+                b.run(self.args, self.out)
+
+    def test_wrong_model_or_truncated_weights(self):
+        path = self.models["8B"]
+        self.assertTrue(b.valid_model(path, "8B"))
+        self.assertFalse(b.valid_model(path, "14B"))
+        w = path / "model.safetensors"
+        w.write_bytes(w.read_bytes()[:-1])
+        self.assertFalse(b.valid_model(path, "8B"))
+
+    def test_existing_weights_skip_download(self):
+        b.download(self.out, list(b.SIZES))
+
+    def test_download_allowlist_and_hash(self):
+        source = self.models["8B"]
+        dest = self.out / "download"
+        names = ["tokenizer.json", "config.json", "model.safetensors"]
+        files = [SimpleNamespace(rfilename=x, size=(source / x).stat().st_size,
+                                 lfs=SimpleNamespace(sha256=b.sha256(source / x))) for x in names]
+        files.append(SimpleNamespace(rfilename="untrusted.py"))
+        api = SimpleNamespace(model_info=lambda *a, **kw: SimpleNamespace(sha="a"*40, siblings=files))
+        def fetch(repo, name, **kw):
+            self.assertEqual(repo, "Qwen/Qwen3-8B")
+            self.assertFalse(kw["token"])
+            self.assertEqual(kw["revision"], "a"*40)
+            self.assertIn(name, names)
+            return b.shutil.copy(source / name, kw["local_dir"])
+        pkg = SimpleNamespace(HfApi=lambda **kw: api, hf_hub_download=fetch)
+        with patch.dict(b.sys.modules, huggingface_hub=pkg), patch.object(b, "find_model", return_value=None), \
+                patch.object(b.shutil, "disk_usage", return_value=SimpleNamespace(free=9 << 30)):
+            b.download(dest, ["8B"])
+            self.assertTrue(b.valid_model(dest / "Qwen3-8B", "8B"))
+            files[2].lfs.sha256 = "0" * 64
+            with self.assertRaises(RuntimeError):
+                b.download(self.out / "second", ["8B"])
+
+    def test_subprocess_isolation(self):
+        with patch.object(b, "inspect_cards", return_value=[dict(uid="GPU-a", ready=True)]):
+            code = "import os; print(os.getenv('CUDA_VISIBLE_DEVICES'), os.getenv('HF_HUB_OFFLINE'))"
+            rc, text = b.execute([b.sys.executable, "-c", code], self.out, ["GPU-a"], 5)
+            self.assertEqual((rc, text.strip()), (0, "GPU-a 1"))
+
+    def test_missing_graph_controls(self):
+        with self.assertRaises(ValueError):
+            b.model_cmd(b.Point("B5", "8B", 1, 1), self.models["8B"], {"--tp-size"}, self.out)
+
+    def test_invalid_results(self):
+        path = self.out / "row.jsonl"
+        p = b.plan()[0]
+        for latency in (0, -1, float("nan"), None):
+            path.write_text(json.dumps(dict(run_name=p.name, batch_size=1, input_len=1024,
+                                            output_len=64, prefill_latency=latency, median_decode_latency=1)))
+            with self.assertRaises(ValueError):
+                b.result(path, p)
+
+    def test_visibility_and_busy(self):
+        rows = [[f"GPU-{n}", "H20", "98000", "10", "0", "600", "Disabled"] for n in range(6)]
+        rows[2][1] = "H200"
+        rows[3][-1] = "Enabled"
+        rows[4][4] = "20"
+        with patch.object(b, "query", side_effect=[rows, [["GPU-1"]]]), \
+                patch.object(b, "cuda_ids", return_value=[f"GPU-{i}" for i in (5, 1, 2, 3, 4)]):
+            self.assertEqual([c["uid"] for c in b.inspect_cards() if c["ready"]], ["GPU-5"])
+        with patch.object(b, "inspect_cards", return_value=[]), patch.object(b.sp, "Popen") as pop:
+            with self.assertRaises(ValueError):
+                b.execute(["never"], self.out, ["GPU-1"], 5)
+            pop.assert_not_called()
+
+    def test_empty_output_is_failure(self):
+        with patch.object(b, "execute", return_value=(0, "")):
+            with self.assertRaises(RuntimeError):
+                b.attempt(b.plan()[0], self.models["8B"], self.flags, ["a"], self.out, 5)
+
+    def test_no_fallback_on_other_error(self):
+        with patch.object(b, "probe", return_value=self.env), \
+                patch.object(b, "execute", return_value=(1, "bad argument")) as runner, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.args.only = {"B6"}
+            self.assertEqual(b.run(self.args, self.out), 2)
+            self.assertEqual(runner.call_count, 8)
+
+    def test_analysis(self):
+        self.args.fit_script = self.out / "convert.py"
+        self.args.configs = self.out
+        self.args.decode_max, self.args.prefill_max = 256, 2048
+        for point in b.plan():
+            b.save(self.out / (point.group + ".json"), {})
+        self.args.fit_script.write_text("""
+from pathlib import Path
+import sys
+a = sys.argv
+if '--help' in a:
+    print('curves --no-cuda-graph')
+elif a[1] == 'from-model-batch':
+    assert ('_off.jsonl' in a[2]) == ('--no-cuda-graph' in a)
+    Path(a[a.index('-o')+1]).write_text('{}\\n' * 2 * len(Path(a[2]).read_text().splitlines()))
+else:
+    assert a[1] == 'curves' and a.count('--group') == 7
+    out = Path(a[a.index('--out')+1])
+    out.mkdir()
+    (out / 'curves_report.md').write_text('test')
+""")
+        with patch.object(b, "probe", return_value=self.env), \
+                patch.object(b, "execute", side_effect=fake_execute), contextlib.redirect_stdout(io.StringIO()):
+            b.run(self.args, self.out)
+            self.assertEqual(b.analyze(self.args, self.out), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

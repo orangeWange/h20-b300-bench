@@ -1,0 +1,96 @@
+# H20 单机实测
+
+在 Linux 上检查空闲 H20，运行 NCCL、带宽、BF16 矩阵乘和 SGLang 静态批次测试。当前版本只对 H20 启动负载。脚本自带中文进度、逐点日志和断点续跑。
+
+## 第一次使用
+
+在调度器分配给你的 GPU 作业内，或已获准独占的机器上，使用普通用户和已批准的 Python 环境。建议 Python 3.10 以上。只需下载本仓库的 **bench.py**，按交付的固定提交和 SHA-256 校验后进入脚本目录。请勿把网络响应直接交给解释器。
+
+**1. 先检查。** 不下载权重，不运行压测。若有可用 GPU 和 SGLang，会调用其帮助命令并初始化 CUDA 检查 BF16。
+
+~~~bash
+python3 bench.py check
+~~~
+
+如果模型在其他目录，例如 /data/weights/Qwen3-8B，请先执行下列命令，再重新检查。后续命令都会沿用此设置。
+
+~~~bash
+export H20_MODELS=/data/weights
+python3 bench.py check
+~~~
+
+**2. 仅当缺模型且所在环境允许访问 Hugging Face 时下载。** 完整权重约 110 GB，建议至少准备 125 GB 可用空间。下载会使用已安装的 huggingface_hub，默认保存到当前目录的 models 下。已有模型会跳过。
+
+~~~bash
+python3 bench.py download
+~~~
+
+只补一款可用 `python3 bench.py download --sizes 8B`。下载源限定为 huggingface.co 上 Qwen 组织的 Qwen3-0.6B、8B、14B 和 32B。按查询到的提交下载配置、分词器和 safetensors，禁用隐式令牌，核对权重 SHA-256。中断后重试同一命令。网络策略不允许时，可让管理员准备模型目录，跳过此步。
+
+**3. 跑测试。** 先确认有权使用当前可见的卡。完整计划需要 8 张空闲 H20。只分到少量卡也可执行，超过可用卡数的项目会跳过。
+
+~~~bash
+python3 bench.py run
+~~~
+
+输出放在当前目录的 results 中。查看进度和未完成原因可执行
+
+~~~bash
+cat results/report.md
+~~~
+
+中断后在同一环境、同一目录重新执行原命令。已完成及已降级的点会保留。要重新测量、变更 GPU 分配、升级软件或调整测点，请换新目录，例如 `python3 bench.py run --out results-new`。每点独立加载模型并预热，耗时取决于存储和 Graph 捕获速度，单项超时默认 1800 秒，可用 --timeout 调整。
+
+## 常用操作
+
+~~~bash
+# 仅查看计划，无需 GPU
+python3 bench.py plan
+# 单独验证 SGLang 和 0.6B、14B 两个模型
+python3 bench.py run --only B7 --out results-b7
+# 只测通信和硬件
+python3 bench.py run --only A1 A2 --out results-hw
+# 全量加测 B1 batch 16 和 B6 各 TP 的 batch 128
+python3 bench.py run --extra --out results-extra
+# 测试脚本自身，不需要 GPU 和模型
+python3 -B -m unittest -v
+~~~
+
+## 依赖与测点
+
+| 项目 | 所需环境及测量内容 |
+|---|---|
+| A1 | PATH 中的 nccl-tests all_reduce_perf，单进程 2、4、8 卡，BF16，8 KiB 至 1 GiB，每次翻倍。 |
+| A2 | PATH 中的 nvbandwidth 使用选中卡。mamf-finder.py 在首卡跑 BF16 的 4096 和 8192 组合，仅供参考。可用 MAMF_PATH 指定可信脚本绝对路径。 |
+| B1–B4 | 8B TP1 的批次、输入长度、固定 2048 token 和长上下文，共 16 点。B2 和 B3 的 1 × 2048 分别执行。 |
+| B5 | 0.6B、8B 关闭 Prefill 和 Decode CUDA Graph，共 4 点。 |
+| B6 | 32B TP1、2、4、8 各跑 batch 1 和 32。仅当 TP1 的 batch 32 明确遇到显存或 KV 限制时重试 16，报告标注实际值。 |
+| B7 | 0.6B、14B TP1 各跑 batch 1 和 32，共 4 点。 |
+
+B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16 和 safetensors，KV 使用 auto 跟随权重精度。Graph 开表示按框架默认策略请求，具体是否回退请核对启动日志。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
+
+可用 --models 指定模型父目录，也检查常见本地目录和 Hugging Face 缓存。校验模型结构、分片、权重类型与文件长度。只使用可信模型和依赖。请向管理员申请缺失环境，脚本不安装软件、不提权、不自动上传。可参考 [SGLang](https://github.com/sgl-project/sglang)、[NCCL Tests](https://github.com/NVIDIA/nccl-tests)、[nvbandwidth](https://github.com/NVIDIA/nvbandwidth) 和 [mamf-finder](https://github.com/stas00/ml-engineering/tree/master/compute/accelerator/benchmarks)。
+
+## 结果与安全边界
+
+- 依据 CUDA 驱动实际可见设备选择最多 8 张 H20。排除 MIG、已有计算进程、显存占用达到 1024 MiB、利用率非零或状态不明的卡。每个子进程启动前复查。检查无法替代调度器独占分配，未设置限制时可能用到全部空闲卡。
+- 测量期间为子进程设置 Hugging Face 和 Transformers 离线模式。这些环境变量不能替代网络隔离。外部依赖可能需要已批准的本地编译缓存。仅在可信环境下执行。
+- results/report.md 汇总进度与耗时。environment.json 记录检测环境，state.json 记录逐点状态与 Graph 日志摘录。子目录中保留原始输出、命令和日志。根目录 JSONL 按模型、TP、Graph 模式拆为最多 9 份。
+- 退出码 0 表示所选项目完成，2 表示条件不齐、缺测、降级或复检不完整，1 表示无法继续。单项失败不影响后续点。结果目录可能含机器信息和本地路径，请留在受控环境内，勿提交到公开仓库。
+
+## 可选的校准复检
+
+使用可信的外部校准脚本。仅需样本转换时，可省略配置和 Graph 上限。旧版不支持 --no-cuda-graph 时保留关 Graph 原始数据，避免错误标记。完整复检需要支持 curves 的版本，且全部 B 组测点齐备。
+
+~~~bash
+python3 bench.py analyze --fit-script calibration/fit_step_model.py
+~~~
+
+从仿真器导出 H20 配置到 configs，命名为 H20_0.6B_tp1.json、H20_8B_tp1.json、H20_14B_tp1.json 和 H20_32B_tp1.json、H20_32B_tp2.json、H20_32B_tp4.json、H20_32B_tp8.json。下面的两个数仅为示例，必须按实际捕获日志核实。若不同组的有效上限不同，请勿套用统一阈值。
+
+~~~bash
+python3 bench.py analyze --fit-script calibration/fit_step_model.py \
+  --configs configs --decode-max 256 --prefill-max 2048
+~~~
+
+使用其他结果目录时附上相同的 --out，额外测点需附 --extra。样本和报告存放在结果目录下独立的 analysis-* 子目录。脚本不会修改仿真器内核。若没有曲线通过，可根据复检命令中记录的分组用校准工具 fit 拟合静态参数。
