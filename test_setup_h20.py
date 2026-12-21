@@ -194,6 +194,49 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             setup.use_headers(self.disk, {})
 
+    def test_split_config_requires_real_arch_header(self):
+        system = patch.object(setup, "SYSTEM_INCLUDE", self.disk / "absent", create=True)
+        system.start()
+        self.addCleanup(system.stop)
+        inc = self.disk / "python-headers"
+        inc.mkdir(mode=0o700)
+        (inc / "Python.h").touch()
+        (inc / "pyconfig.h").write_text('#if defined(__LP64__)\n# include "pyconfig-64.h"\n#endif\n')
+        config = inc / "pyconfig-64.h"
+        with self.assertRaisesRegex(RuntimeError, "pyconfig-64.h"):
+            setup.use_headers(self.disk, {})
+        config.symlink_to(inc / "pyconfig.h")
+        with self.assertRaisesRegex(RuntimeError, "pyconfig-64.h"):
+            setup.use_headers(self.disk, {})
+        config.unlink()
+        config.write_text("#define SIZEOF_VOID_P 8\n")
+        env = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup.use_headers(self.disk, env)
+        self.assertEqual(env["CPATH"], str(inc))
+
+    def test_split_config_used_by_compiler_and_runtime(self):
+        inc = self.disk / "python-headers"
+        inc.mkdir(mode=0o700)
+        (inc / "Python.h").touch()
+        (inc / "pyconfig.h").write_text('#include "pyconfig-64.h"\n')
+        system = self.disk / "system"
+        system.mkdir(mode=0o755)
+        (system / "pyconfig-64.h").write_text("#define SIZEOF_VOID_P 8\n")
+        env = {"CPATH": "/other"}
+        with patch.object(setup, "SYSTEM_INCLUDE", system, create=True), \
+                patch.object(setup, "activate", return_value=sys.executable), \
+                patch.object(setup, "call") as run, contextlib.redirect_stdout(io.StringIO()):
+            setup.probe_headers(self.disk, self.disk, inc, env)
+            search = str(inc) + os.pathsep + str(system) + os.pathsep + "/other"
+            self.assertEqual(run.call_args_list[0].args[2]["CPATH"], search)
+            self.assertEqual(env, {"CPATH": "/other"})
+            setup.use_headers(self.disk, env)
+            self.assertEqual(env["CPATH"], search)
+            system.chmod(0o777)
+            with self.assertRaisesRegex(RuntimeError, "pyconfig-64.h"):
+                setup.use_headers(self.disk, {})
+
     def test_explicit_header_release_preserves_python_source_and_signer(self):
         base = "python3|3.11.6-9.os4.x86_64|python3.11-3.11.6-9.os4.src.rpm|RSA/SHA256, Key ID 01234567abcdef12"
         expected = base.replace("9.os4", "10.os4.1")

@@ -43,6 +43,8 @@ python3 -I -B -S setup_h20.py check
 
 headers 通过 dnf download 获取 python3-devel 或 python3.11-devel，默认要求与解释器的 RPM 构建号完全匹配。它使用系统已有的可信签名密钥，核对签名、载荷摘要、签名密钥 ID、版本、架构和源 RPM。通过后只提取 Python 头文件，用 GCC 编译一个小型 C 扩展，再由现有虚拟环境加载，检查 Python 版本、指针和常用对象的大小。检查通过后才保存到数据盘私有目录 python-headers。后续 check 和 run 会在子进程的 CPATH 中加入该目录。
 
+部分发行版把 pyconfig.h 和 pyconfig-64.h 分别放在 python3-devel 与 python3-libs 中。若私有 pyconfig.h 引用了缺失的 pyconfig-64.h，脚本会检查 /usr/include/python3.11/pyconfig-64.h 的类型、路径、所有者和写入权限，符合要求时将其目录加入子进程的 CPATH。编译检查和实测使用相同的搜索顺序，优先使用私有头文件。此操作不改写系统文件或登录环境。
+
 如果当前构建已从获准的软件源下架，可按 `/usr/include/python3.11/Python.h` 查询可用包。确认允许使用同一发行版、相同 CPython 补丁版本和架构的较新开发包时，可执行 `python3 -I -B -S setup_h20.py headers --header-release 构建号`。只填 RPM 的 RELEASE 字段，不含 Python 版本和架构。此选项仍要求源包名称相同、源包构建号与指定值一致、签名密钥 ID 与系统 Python 一致。它不会升级解释器或覆盖已有头文件。小型扩展通过只说明基本兼容，还要执行 check 验证 Triton，再做 B2 试跑。若验签或兼容性检查失败，请保留报错并向管理员申请精确匹配的签名开发包。
 
 check 的 Triton 日志为数据盘工作目录内的 triton-check.log，SGLang 接口日志为 sglang-help.log。确认环境通过、8B 权重就绪且有权使用空闲 GPU 后，再执行 `python3 -I -B -S setup_h20.py run --only B2 --out trial-b2-v2`。两个测点间若无活动计算进程但显存或利用率还未回落，脚本每秒复查一次，最多五次。发现计算进程时立即跳过。

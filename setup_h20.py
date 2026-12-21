@@ -24,6 +24,7 @@ BENCH_URL = ("https://raw.githubusercontent.com/orangeWange/h20-b300-bench/"
              "ec4fbf1b52680339729c7def212b504edacb67b5/bench.py")
 PIP = "pip==25.3 --hash=sha256:9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd\n"
 MARKER = "h20-private-venv-1\n"
+SYSTEM_INCLUDE = Path("/usr/include/python3.11")
 
 
 def target():
@@ -145,15 +146,40 @@ def call(cmd, root, env, **kwargs):
     return subprocess.run([str(s) for s in cmd], cwd=root, env=env, check=True, **kwargs)
 
 
+def header_search_path(inc, env):
+    for name in ("Python.h", "pyconfig.h"):
+        if (inc / name).is_symlink() or not (inc / name).is_file():
+            raise RuntimeError(f"私有头文件不完整，缺少 {name}")
+    paths = [str(inc)]
+    # Some RPM distributions put the selector in python3-devel and the
+    # architecture-specific configuration in the installed python3-libs.
+    selector = (inc / "pyconfig.h").read_bytes()
+    if re.search(rb'(?m)^[ \t]*#[ \t]*include[ \t]*["<]pyconfig-64\.h[">]', selector):
+        filename = "pyconfig-64.h"
+        local = inc / filename
+        if local.is_symlink() or (local.exists() and not local.is_file()):
+            raise RuntimeError(f"私有 {filename} 不是普通文件")
+        if not local.is_file():
+            system = SYSTEM_INCLUDE / filename
+            if not system.is_file() or system.resolve() != system:
+                raise RuntimeError(f"缺少可信的 {system}，请核对已安装的 python3-libs")
+            for item in (SYSTEM_INCLUDE, system):
+                info = item.stat()
+                if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                    raise RuntimeError(f"{system} 或所在目录不是可信路径")
+            paths.append(str(SYSTEM_INCLUDE))
+            print("复用系统 Python 架构配置", system, flush=True)
+    if env.get("CPATH"):
+        paths.extend(env["CPATH"].split(os.pathsep))
+    return os.pathsep.join(dict.fromkeys(paths))
+
+
 def use_headers(root, env):
     inc = root / "python-headers"
     if not inc.exists() and not inc.is_symlink():
         return
     private_folder(inc)
-    for name in ("Python.h", "pyconfig.h"):
-        if (inc / name).is_symlink() or not (inc / name).is_file():
-            raise RuntimeError(f"私有头文件不完整，缺少 {name}")
-    env["CPATH"] = str(inc) + (os.pathsep + env["CPATH"] if env.get("CPATH") else "")
+    env["CPATH"] = header_search_path(inc, env)
     print("私有 Python 头文件", inc, flush=True)
 
 
@@ -225,6 +251,7 @@ if module.sizes() != expected or sys.hexversion != int(sys.argv[2]):
 
 
 def probe_headers(root, work, inc, env):
+    env = {**env, "CPATH": header_search_path(inc, env)}
     py = activate(root, env.copy())
     extension = work / "_header_probe.so"
     call(["gcc", "-shared", "-fPIC", "-I", inc, "-DEXPECTED_VERSION=" + hex(sys.hexversion),
