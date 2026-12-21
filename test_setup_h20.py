@@ -1,4 +1,8 @@
 """Offline tests for the dedicated-disk installer."""
+import contextlib
+import io
+import subprocess
+import sys
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +17,36 @@ class SetupTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.disk = Path(tmp.name).resolve()
+
+    def test_help_and_missing_disk_in_isolated_mode(self):
+        cmd = [sys.executable, "-I", "-B", "-S", setup.__file__]
+        env = os.environ.copy()
+        env.pop("H20_DISK", None)
+        help_result = subprocess.run(cmd + ["--help"], env=env, capture_output=True, text=True)
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        for value in (None, "", "   "):
+            if value is not None:
+                env["H20_DISK"] = value
+            result = subprocess.run(cmd + ["install", "--allow-root"], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("--disk", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_disk_path_and_precedence(self):
+        options = ["--disk", str(self.disk)]
+        for value, cli in [(None, options), (str(self.disk), []), ("/other", options)]:
+            with self.subTest(value=value, args=cli), patch.dict(os.environ), \
+                    patch.object(sys, "argv", ["setup_h20.py", "install", "--allow-root", *cli]), \
+                    patch.object(os, "umask"), patch.object(setup, "target"), \
+                    patch.object(setup, "validate_disk", side_effect=RuntimeError("stop")) as validate, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                os.environ.pop("H20_DISK", None)
+                if value is not None:
+                    os.environ["H20_DISK"] = value
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    setup.main()
+                validate.assert_called_once_with(self.disk)
 
     def test_reject_non_mount(self):
         with self.assertRaises(RuntimeError):

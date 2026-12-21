@@ -16,8 +16,6 @@ import subprocess
 import sys
 import urllib.request
 
-# Supply --disk or H20_DISK. Never fall back to the OS disk.
-DEFAULT_DISK = os.environ.get("H20_DISK")
 BENCH_SHA = "0184726ce036f5232cfb5a6051bbb325929c80208b03fc693f2d446ba9d81d17"
 BENCH_URL = ("https://raw.githubusercontent.com/orangeWange/h20-b300-bench/"
              "f2cae4e5c0c63065407d24c66a3ca42622878a18/bench.py")
@@ -215,7 +213,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=["install", "check", "download", "run", "plan"])
     parser.add_argument("--allow-root", action="store_true", help="仅用于获准使用 root 的受控环境")
-    parser.add_argument("--disk", type=Path, default=Path(DEFAULT_DISK), help="数据盘挂载点")
+    parser.add_argument("--disk", default=os.environ.get("H20_DISK"), help="数据盘挂载点，优先于 H20_DISK")
     args, more = parser.parse_known_args()
     if args.action in ("install", "check") and more:
         parser.error("install/check 不接受附加参数")
@@ -223,8 +221,9 @@ def main():
         parser.error("建议使用普通用户。若已获准使用 root，请显式附加 --allow-root")
     if not os.geteuid():
         print("注意：虚拟环境隔离 Python 包，安装和测试仍以 root 身份执行。", flush=True)
-    if not args.disk:
-        parser.error("请指定数据盘挂载点 --disk 或设置 H20_DISK")
+    if not args.disk or not args.disk.strip():
+        parser.error("请指定数据盘挂载点 --disk /mnt/your-data-disk 或设置 H20_DISK")
+    args.disk = Path(args.disk)
     target()
     validate_disk(args.disk)
     root = workspace(args.disk, args.action == "install")
