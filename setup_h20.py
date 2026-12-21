@@ -142,6 +142,29 @@ def activate(root, env):
     return py
 
 
+def configure_cuda(root, env):
+    """Expose CUDA 13 pip wheels to DeepGEMM and JIT subprocesses for this run."""
+    candidates = [Path(env[k]) for k in ("CUDA_HOME", "CUDA_PATH") if env.get(k)]
+    for lib in ("lib", "lib64"):
+        candidates.append(root / "venv" / lib / "python3.11/site-packages/nvidia/cu13")
+    system_nvcc = shutil.which("nvcc", path=env.get("PATH", os.defpath))
+    if system_nvcc:
+        candidates.append(Path(system_nvcc).resolve().parent.parent)
+    candidates.append(Path("/usr/local/cuda"))
+    for home in candidates:
+        nvcc = home / "bin/nvcc"
+        if not (home.is_absolute() and nvcc.is_file() and os.access(nvcc, os.X_OK)
+                and (home / "include/cuda.h").is_file()
+                and (home / "include/cuda_runtime.h").is_file()):
+            continue
+        env["CUDA_HOME"] = env["CUDA_PATH"] = str(home)
+        env["PATH"] = str(home / "bin") + os.pathsep + env.get("PATH", os.defpath)
+        print("CUDA 工具链", home, flush=True)
+        return
+    raise RuntimeError("未找到包含可执行 bin/nvcc、include/cuda.h 和 cuda_runtime.h 的 CUDA 工具链。"
+                       "请检查虚拟环境的 nvidia-cuda-nvcc、nvidia-cuda-runtime 或指定可信的 CUDA_HOME。")
+
+
 def install(root, env):
     if shutil.disk_usage(root).free < 35 * 2**30:
         raise RuntimeError("环境安装请至少预留 35 GiB，四个模型另需约 113 GB")
@@ -234,6 +257,8 @@ def main():
         py = install(root, env) if args.action == "install" else activate(root, env)
         if hashlib.sha256((root / "bench.py").read_bytes()).hexdigest() != BENCH_SHA:
             raise RuntimeError("数据盘 bench.py 版本不符，请重新执行 install")
+        if args.action in ("install", "check", "run"):
+            configure_cuda(root, env)
         if args.action in ("install", "check"):
             env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
             call([py, "-I", "-B", "-c", VERIFY], root, env)
