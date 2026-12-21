@@ -1,0 +1,11 @@
+{
+  "name": "NVIDIA H20 96GB",
+  "memory_bytes_per_gpu": 96000000000,
+  "effective_fp16_tflops": 132.852,
+  "effective_hbm_gb_s": 3149.08,
+  "effective_interconnect_gb_s": 260.297,
+  "collective_latency_ms": 1e-07,
+  "ep_communication_latency_ms": 0.02,
+  "kernel_overhead_ms": 0.0178635,
+  "gpu_count": 1
+}

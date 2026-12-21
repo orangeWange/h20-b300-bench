@@ -1,0 +1,57 @@
+group,source,tag,split,phase,regime,steps,tokens,prefill_new_tokens,prefill_reused_tokens,measured_ms,predicted_ms,error_pct,compute_bound_ms,memory_bound_ms,attention_ms,kernel_overhead_ms,communication_ms,extended_predicted_ms,extended_error_pct
+H20_0.6B_tp1,H20_0.6B_tp1_on.jsonl:1,B7_H20_0.6B_tp1_on_b1_l1024/prefill,train,prefill,prefill new1k-8k,1,1024,1024,0,11.4371,9.31247,-18.58,7.69516,0.0989078,0.906093,1.51839,0,10.7661,-5.87
+H20_0.6B_tp1,H20_0.6B_tp1_on.jsonl:2,B7_H20_0.6B_tp1_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,1.94649,1.9355,-0.56,0,0.417105,0.0384954,1.51839,0,2.03313,4.45
+H20_0.6B_tp1,H20_0.6B_tp1_on.jsonl:3,B7_H20_0.6B_tp1_on_b32_l1024/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,268.994,247.866,-7.85,246.245,0.101899,28.995,1.51839,0,292.177,8.62
+H20_0.6B_tp1,H20_0.6B_tp1_on.jsonl:4,B7_H20_0.6B_tp1_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,4.83328,3.13185,-35.20,0,1.61345,1.23185,1.51839,0,3.37063,-30.26
+H20_8B_tp1,H20_8B_tp1_on.jsonl:1,B1_H20_8B_tp1_on_b1_l1024/prefill,test,prefill,prefill new1k-8k,1,1024,1024,0,110.754,111.746,0.90,109.403,0.395342,2.32995,1.94712,0,110.513,-0.22
+H20_8B_tp1,H20_8B_tp1_on.jsonl:2,B1_H20_8B_tp1_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,6.48584,6.80325,4.89,0,4.85613,0.0494941,1.94712,0,6.82121,5.17
+H20_8B_tp1,H20_8B_tp1_on.jsonl:3,B1_H20_8B_tp1_on_b8_l1024/prefill,train,prefill,prefill new>=8k,1,8192,8192,0,865.687,877.569,1.37,875.226,0.396017,18.6396,1.94712,0,870.046,0.50
+H20_8B_tp1,H20_8B_tp1_on.jsonl:4,B1_H20_8B_tp1_on_b8_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,8,0,0,7.28266,7.15039,-1.82,0,5.20327,0.395953,1.94712,0,7.20627,-1.05
+H20_8B_tp1,H20_8B_tp1_on.jsonl:5,B1_H20_8B_tp1_on_b32_l1024/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,3380.89,3503.25,3.62,3500.91,0.398333,74.5585,1.94712,0,3474.16,2.76
+H20_8B_tp1,H20_8B_tp1_on.jsonl:6,B1_H20_8B_tp1_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,10.6767,8.34056,-21.88,0,6.39344,1.58381,1.94712,0,8.52648,-20.14
+H20_8B_tp1,H20_8B_tp1_on.jsonl:7,B1_H20_8B_tp1_on_b64_l1024/prefill,test,prefill,prefill new>=8k,1,65536,65536,0,6743.17,7004.36,3.87,7002.41,0,149.117,1.94712,0,6946.47,3.01
+H20_8B_tp1,H20_8B_tp1_on.jsonl:8,B1_H20_8B_tp1_on_b64_l1024/decode,test,decode,decode bs9-64 ctx<4k,1,64,0,0,15.8817,12.4064,-21.88,7.29168,3.16762,3.16762,1.94712,0,12.2238,-23.03
+H20_8B_tp1,H20_8B_tp1_on.jsonl:9,B1_H20_8B_tp1_on_b128_l256/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,3330.36,3448.19,3.54,3446.24,0,18.6942,1.94712,0,3420.29,2.70
+H20_8B_tp1,H20_8B_tp1_on.jsonl:10,B1_H20_8B_tp1_on_b128_l256/decode,train,decode,decode bs65+ ctx<4k,1,128,0,0,21.7156,18.2626,-15.90,14.5834,1.73215,1.73215,1.94712,0,17.9007,-17.57
+H20_8B_tp1,H20_8B_tp1_on.jsonl:11,B1_H20_8B_tp1_on_b256_l256/prefill,train,prefill,prefill new>=8k,1,65536,65536,0,6642.45,6894.43,3.79,6892.48,0,37.3884,1.94712,0,6839,2.96
+H20_8B_tp1,H20_8B_tp1_on.jsonl:12,B1_H20_8B_tp1_on_b256_l256/decode,train,decode,decode bs65+ ctx<4k,1,256,0,0,40.4958,34.5782,-14.61,29.1667,3.46431,3.46431,1.94712,0,34.2198,-15.50
+H20_8B_tp1,H20_8B_tp1_on.jsonl:13,B2_H20_8B_tp1_on_b1_l128/prefill,train,prefill,prefill new<1k,1,128,128,0,17.4099,15.7633,-9.46,13.4208,0.395342,0.0366542,1.94712,0,15.3223,-11.99
+H20_8B_tp1,H20_8B_tp1_on.jsonl:14,B2_H20_8B_tp1_on_b1_l128/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,6.30159,6.7613,7.30,0,4.81418,0.00753884,1.94712,0,6.77596,7.53
+H20_8B_tp1,H20_8B_tp1_on.jsonl:15,B2_H20_8B_tp1_on_b1_l512/prefill,test,prefill,prefill new<1k,1,512,512,0,57.4417,56.4622,-1.71,54.1197,0.395342,0.583057,1.94712,0,55.6916,-3.05
+H20_8B_tp1,H20_8B_tp1_on.jsonl:16,B2_H20_8B_tp1_on_b1_l512/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,6.31386,6.77928,7.37,0,4.83216,0.0255197,1.94712,0,6.79535,7.63
+H20_8B_tp1,H20_8B_tp1_on.jsonl:17,B2_H20_8B_tp1_on_b1_l2048/prefill,train,prefill,prefill new1k-8k,1,2048,2048,0,222.485,225.804,1.49,223.462,0.395342,9.31527,1.94712,0,223.568,0.49
+H20_8B_tp1,H20_8B_tp1_on.jsonl:18,B2_H20_8B_tp1_on_b1_l2048/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,6.43907,6.8512,6.40,0,4.90408,0.097443,1.94712,0,6.87293,6.74
+H20_8B_tp1,H20_8B_tp1_on.jsonl:19,B2_H20_8B_tp1_on_b1_l8192/prefill,train,prefill,prefill new>=8k,1,8192,8192,0,986.849,1007.92,2.14,1005.58,0.395342,148.99,1.94712,0,997.472,1.08
+H20_8B_tp1,H20_8B_tp1_on.jsonl:20,B2_H20_8B_tp1_on_b1_l8192/decode,test,decode,decode bs1-8 ctx4k-32k,1,1,0,0,7.0324,7.13889,1.51,0,5.19178,0.385136,1.94712,0,7.18325,2.15
+H20_8B_tp1,H20_8B_tp1_on.jsonl:21,B3_H20_8B_tp1_on_b16_l128/prefill,train,prefill,prefill new1k-8k,1,2048,2048,0,214.129,217.077,1.38,214.733,0.396789,0.586467,1.94712,0,215.037,0.42
+H20_8B_tp1,H20_8B_tp1_on.jsonl:22,B3_H20_8B_tp1_on_b16_l128/decode,train,decode,decode bs9-64 ctx<4k,1,16,0,0,7.00125,6.87583,-1.79,0,4.92871,0.120621,1.94712,0,6.92227,-1.13
+H20_8B_tp1,H20_8B_tp1_on.jsonl:23,B3_H20_8B_tp1_on_b8_l256/prefill,train,prefill,prefill new1k-8k,1,2048,2048,0,214.998,217.658,1.24,215.315,0.396017,1.16839,1.94712,0,215.605,0.28
+H20_8B_tp1,H20_8B_tp1_on.jsonl:24,B3_H20_8B_tp1_on_b8_l256/decode,test,decode,decode bs1-8 ctx<4k,1,8,0,0,6.68831,6.86269,2.61,0,4.91557,0.10826,1.94712,0,6.89596,3.10
+H20_8B_tp1,H20_8B_tp1_on.jsonl:25,B3_H20_8B_tp1_on_b2_l1024/prefill,test,prefill,prefill new1k-8k,1,2048,2048,0,218.179,221.149,1.36,218.807,0.395438,4.65991,1.94712,0,219.018,0.38
+H20_8B_tp1,H20_8B_tp1_on.jsonl:26,B3_H20_8B_tp1_on_b2_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,2,0,0,6.66684,6.85284,2.79,0,4.90572,0.0989882,1.94712,0,6.87622,3.14
+H20_8B_tp1,H20_8B_tp1_on.jsonl:27,B3_H20_8B_tp1_on_b1_l2048/prefill,train,prefill,prefill new1k-8k,1,2048,2048,0,222.465,225.804,1.50,223.462,0.395342,9.31527,1.94712,0,223.568,0.50
+H20_8B_tp1,H20_8B_tp1_on.jsonl:28,B3_H20_8B_tp1_on_b1_l2048/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,6.4493,6.8512,6.23,0,4.90408,0.097443,1.94712,0,6.87293,6.57
+H20_8B_tp1,H20_8B_tp1_on.jsonl:29,B4_H20_8B_tp1_on_b1_l16384/prefill,train,prefill,prefill new>=8k,1,16384,16384,0,2231.33,2311.44,3.59,2309.1,0.395342,595.923,1.94712,0,2284.2,2.37
+H20_8B_tp1,H20_8B_tp1_on.jsonl:30,B4_H20_8B_tp1_on_b1_l16384/decode,train,decode,decode bs1-8 ctx4k-32k,1,1,0,0,7.70015,7.52249,-2.31,0,5.57537,0.768727,1.94712,0,7.597,-1.34
+H20_8B_tp1,H20_8B_tp1_on.jsonl:31,B4_H20_8B_tp1_on_b1_l65536/prefill,test,prefill,prefill new>=8k,1,65536,65536,0,15440.5,16389.4,6.15,16387,0.395342,9534.33,1.94712,0,16121,4.41
+H20_8B_tp1,H20_8B_tp1_on.jsonl:32,B4_H20_8B_tp1_on_b1_l65536/decode,test,decode,decode bs1-8 ctx>=32k,1,1,0,0,11.8196,9.82403,-16.88,0,7.87691,3.07027,1.94712,0,10.0795,-14.72
+H20_14B_tp1,H20_14B_tp1_on.jsonl:1,B7_H20_14B_tp1_on_b1_l1024/prefill,test,prefill,prefill new1k-8k,1,1024,1024,0,208.633,209.564,0.45,206.908,0.494153,3.23605,2.16148,0,205.937,-1.29
+H20_14B_tp1,H20_14B_tp1_on.jsonl:2,B7_H20_14B_tp1_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,10.3585,11.1017,7.17,0,8.9402,0.0549935,2.16148,0,11.2264,8.38
+H20_14B_tp1,H20_14B_tp1_on.jsonl:3,B7_H20_14B_tp1_on_b32_l1024/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,6350.88,6623.72,4.30,6621.06,0.497145,103.554,2.16148,0,6524.44,2.73
+H20_14B_tp1,H20_14B_tp1_on.jsonl:4,B7_H20_14B_tp1_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,15.6,12.8095,-17.89,0,10.648,1.75979,2.16148,0,13.1156,-15.93
+H20_32B_tp1,H20_32B_tp1_on.jsonl:1,B6_H20_32B_tp1_on_b1_l1024/prefill,train,prefill,prefill new1k-8k,1,1024,1024,0,491.314,493.28,0.40,489.338,0.494153,8.28428,3.44765,0,482.033,-1.89
+H20_32B_tp1,H20_32B_tp1_on.jsonl:2,B6_H20_32B_tp1_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,22.3868,23.8487,6.53,0,20.401,0.0879895,3.44765,0,23.5884,5.37
+H20_32B_tp1,H20_32B_tp1_on.jsonl:3,B6_H20_32B_tp1_on_b32_l1024/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,15025.2,15662.8,4.24,15658.8,0.497145,265.097,3.44765,0,15359.5,2.23
+H20_32B_tp1,H20_32B_tp1_on.jsonl:4,B6_H20_32B_tp1_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,32.4034,26.5793,-17.97,0,23.1317,2.81567,3.44765,0,26.5809,-17.97
+H20_32B_tp2,H20_32B_tp2_on.jsonl:1,B6_H20_32B_tp2_on_b1_l1024/prefill,train,prefill,prefill new1k-8k,1,1024,1024,0,254.997,254.664,-0.13,244.669,0.247077,4.14214,4.59091,5.15635,250.555,-1.74
+H20_32B_tp2,H20_32B_tp2_on.jsonl:2,B6_H20_32B_tp2_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,13.0042,14.7965,13.78,0,10.2005,0.0439948,4.59091,0.00504828,14.5107,11.58
+H20_32B_tp2,H20_32B_tp2_on.jsonl:3,B6_H20_32B_tp2_on_b32_l1024/prefill,test,prefill,prefill new>=8k,1,32768,32768,0,7740.67,7999.26,3.34,7829.41,0.248572,132.549,4.59091,165.003,7900.97,2.07
+H20_32B_tp2,H20_32B_tp2_on.jsonl:4,B6_H20_32B_tp2_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,17.6639,16.3179,-7.62,0,11.5658,1.40783,4.59091,0.161148,16.2136,-8.21
+H20_32B_tp4,H20_32B_tp4_on.jsonl:1,B6_H20_32B_tp4_on_b1_l1024/prefill,train,prefill,prefill new1k-8k,1,1024,1024,0,136.787,134.784,-1.46,122.335,0.123538,2.07107,4.59091,7.73452,133.856,-2.14
+H20_32B_tp4,H20_32B_tp4_on.jsonl:2,B6_H20_32B_tp4_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,8.0062,9.69873,21.14,0,5.10025,0.0219974,4.59091,0.00756603,9.01232,12.57
+H20_32B_tp4,H20_32B_tp4_on.jsonl:3,B6_H20_32B_tp4_on_b32_l1024/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,4018.82,4166.93,3.69,3914.71,0.124286,66.2743,4.59091,247.504,4170.73,3.78
+H20_32B_tp4,H20_32B_tp4_on.jsonl:4,B6_H20_32B_tp4_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,11.5298,10.6155,-7.93,0,5.78292,0.703916,4.59091,0.241716,10.0705,-12.66
+H20_32B_tp8,H20_32B_tp8_on.jsonl:1,B6_H20_32B_tp8_on_b1_l1024/prefill,train,prefill,prefill new1k-8k,1,1024,1024,0,76.5897,74.8436,-2.28,61.1673,0.0617691,1.03554,4.59091,9.0236,75.5063,-1.41
+H20_32B_tp8,H20_32B_tp8_on.jsonl:2,B6_H20_32B_tp8_on_b1_l1024/decode,train,decode,decode bs1-8 ctx<4k,1,1,0,0,5.71102,7.14986,25.19,0,2.55013,0.0109987,4.59091,0.0088249,6.26315,9.67
+H20_32B_tp8,H20_32B_tp8_on.jsonl:3,B6_H20_32B_tp8_on_b32_l1024/prefill,train,prefill,prefill new>=8k,1,32768,32768,0,2155.91,2250.76,4.40,1957.35,0.0621431,33.1371,4.59091,288.755,2305.62,6.94
+H20_32B_tp8,H20_32B_tp8_on.jsonl:4,B6_H20_32B_tp8_on_b32_l1024/decode,train,decode,decode bs9-64 ctx<4k,1,32,0,0,8.17575,7.76437,-5.03,0,2.89146,0.351958,4.59091,0.282,6.99896,-14.39

@@ -1,0 +1,2 @@
+{"run_name": "B6_H20_32B_tp1_on_b1_l1024", "batch_size": 1, "input_len": 1024, "output_len": 64, "prefill_latency": 0.49131375000000005, "median_decode_latency": 0.02238685}
+{"run_name": "B6_H20_32B_tp1_on_b32_l1024", "batch_size": 32, "input_len": 1024, "output_len": 64, "prefill_latency": 15.025154780000001, "median_decode_latency": 0.032403440000000006}

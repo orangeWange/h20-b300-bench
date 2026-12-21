@@ -1,0 +1,8 @@
+{
+  "effective_fp16_tflops": 135.635,
+  "effective_hbm_gb_s": 3255.62,
+  "kernel_overhead_ms": 0.145448,
+  "collective_latency_ms": 1e-07,
+  "gemm_half_saturation_tokens": 26.4362,
+  "kernel_overhead_graph_ms": 0.0168794
+}

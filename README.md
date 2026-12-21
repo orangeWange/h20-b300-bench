@@ -127,6 +127,8 @@ python3 -B -m unittest -v
 | B6 | 32B TP1、2、4、8 各跑 batch 1 和 32。仅当 TP1 的 batch 32 明确遇到显存或 KV 限制时重试 16，报告标注实际值。 |
 | B7 | 0.6B、14B TP1 各跑 batch 1 和 32，共 4 点。 |
 
+A1、A2 所需的 nccl-tests、nvbandwidth 和 mamf-finder 可用 `tools/build_a1_a2.sh` 准备：它只读复用 setup_h20.py 虚拟环境里的 CUDA 13 编译器与 NCCL，另建小虚拟环境安装 cmake 和 nvml.h，三个工具均固定到具体提交，结束时打印 run 命令。H20 的实测数据与校准结果见 `data/h20/README.md`。
+
 B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16 和 safetensors，KV 使用 auto 跟随权重精度。Graph 开表示按框架默认策略请求。脚本从启动日志解析实际捕获的 Decode 最大 batch、Prefill 最大 token 数和 KV 池容量 max_total_num_tokens，写入 state.json 和报告。显存类失败分为 KV 池不足（model_batch 跳过）、KV 池分配失败和 CUDA OOM 三种。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
 
 可用 --models 指定模型父目录，也检查常见本地目录和 Hugging Face 缓存。校验模型结构、分片、权重类型与文件长度。只使用可信模型和依赖。请向管理员申请缺失环境，脚本不安装软件、不提权、不自动上传。可参考 [SGLang](https://github.com/sgl-project/sglang)、[NCCL Tests](https://github.com/NVIDIA/nccl-tests)、[nvbandwidth](https://github.com/NVIDIA/nvbandwidth) 和 [mamf-finder](https://github.com/stas00/ml-engineering/tree/master/compute/accelerator/benchmarks)。

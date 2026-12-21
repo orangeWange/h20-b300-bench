@@ -1,0 +1,16 @@
+{"run_name": "B1_H20_8B_tp1_on_b1_l1024", "batch_size": 1, "input_len": 1024, "output_len": 64, "prefill_latency": 0.11075360000000001, "median_decode_latency": 0.00648584}
+{"run_name": "B1_H20_8B_tp1_on_b8_l1024", "batch_size": 8, "input_len": 1024, "output_len": 64, "prefill_latency": 0.8656866999999999, "median_decode_latency": 0.00728266}
+{"run_name": "B1_H20_8B_tp1_on_b32_l1024", "batch_size": 32, "input_len": 1024, "output_len": 64, "prefill_latency": 3.3808912099999997, "median_decode_latency": 0.010676729999999999}
+{"run_name": "B1_H20_8B_tp1_on_b64_l1024", "batch_size": 64, "input_len": 1024, "output_len": 64, "prefill_latency": 6.74316518, "median_decode_latency": 0.015881740000000002}
+{"run_name": "B1_H20_8B_tp1_on_b128_l256", "batch_size": 128, "input_len": 256, "output_len": 64, "prefill_latency": 3.33035992, "median_decode_latency": 0.02171563}
+{"run_name": "B1_H20_8B_tp1_on_b256_l256", "batch_size": 256, "input_len": 256, "output_len": 64, "prefill_latency": 6.64244965, "median_decode_latency": 0.04049582}
+{"run_name": "B2_H20_8B_tp1_on_b1_l128", "batch_size": 1, "input_len": 128, "output_len": 64, "prefill_latency": 0.017409880000000003, "median_decode_latency": 0.00630159}
+{"run_name": "B2_H20_8B_tp1_on_b1_l512", "batch_size": 1, "input_len": 512, "output_len": 64, "prefill_latency": 0.05744175, "median_decode_latency": 0.00631386}
+{"run_name": "B2_H20_8B_tp1_on_b1_l2048", "batch_size": 1, "input_len": 2048, "output_len": 64, "prefill_latency": 0.22248464, "median_decode_latency": 0.00643907}
+{"run_name": "B2_H20_8B_tp1_on_b1_l8192", "batch_size": 1, "input_len": 8192, "output_len": 64, "prefill_latency": 0.98684914, "median_decode_latency": 0.0070324}
+{"run_name": "B3_H20_8B_tp1_on_b16_l128", "batch_size": 16, "input_len": 128, "output_len": 64, "prefill_latency": 0.21412949, "median_decode_latency": 0.00700125}
+{"run_name": "B3_H20_8B_tp1_on_b8_l256", "batch_size": 8, "input_len": 256, "output_len": 64, "prefill_latency": 0.21499771999999998, "median_decode_latency": 0.00668831}
+{"run_name": "B3_H20_8B_tp1_on_b2_l1024", "batch_size": 2, "input_len": 1024, "output_len": 64, "prefill_latency": 0.21817862, "median_decode_latency": 0.006666839999999999}
+{"run_name": "B3_H20_8B_tp1_on_b1_l2048", "batch_size": 1, "input_len": 2048, "output_len": 64, "prefill_latency": 0.22246482, "median_decode_latency": 0.0064493}
+{"run_name": "B4_H20_8B_tp1_on_b1_l16384", "batch_size": 1, "input_len": 16384, "output_len": 64, "prefill_latency": 2.23132887, "median_decode_latency": 0.00770015}
+{"run_name": "B4_H20_8B_tp1_on_b1_l65536", "batch_size": 1, "input_len": 65536, "output_len": 64, "prefill_latency": 15.44052026, "median_decode_latency": 0.0118196}

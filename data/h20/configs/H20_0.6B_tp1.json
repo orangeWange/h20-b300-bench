@@ -1,0 +1,34 @@
+{
+ "inference": {
+  "page_size": 64,
+  "model": {
+   "name": "Qwen/Qwen3-0.6B",
+   "layers": [
+    {
+     "count": 28,
+     "ffn": "dense"
+    }
+   ],
+   "hidden_size": 1024,
+   "num_attention_heads": 16,
+   "num_kv_heads": 8,
+   "head_dim": 128,
+   "ffn_intermediate_size": 3072,
+   "vocab_size": 151936,
+   "tie_word_embeddings": true
+  },
+  "hardware": {
+   "name": "NVIDIA H20 96GB",
+   "memory_bytes_per_gpu": 96000000000,
+   "effective_fp16_tflops": 148,
+   "effective_hbm_gb_s": 4000,
+   "effective_interconnect_gb_s": 600,
+   "collective_latency_ms": 0.01,
+   "ep_communication_latency_ms": 0.02,
+   "kernel_overhead_ms": 0.005,
+   "gpu_count": 1
+  },
+  "tp_size": 1,
+  "ep_size": 1
+ }
+}
