@@ -37,11 +37,17 @@ def fake_execute(cmd, folder, ids, timeout):
     assert all(flag in cmd for flag in b.DISABLE) == name.startswith("B5")
     assert ("--json-model-override-args" in cmd) == (get("--input-len") == "65536")
     if name == "B6_H20_32B_tp1_on_b32_l1024":
-        return 0, "skipping (32, 1024, 64) due to max batch size limit"
+        return 0, "max_total_num_tokens=30000\nskipping (32, 1024, 64) due to max batch size limit"
+    bs = int(get("--batch-size"))
+    log = "max_total_num_tokens=480000\n"
+    if not name.startswith("B5"):
+        log += (f"Capture target decode CUDA graph end. bs=[1, 2, {bs}], elapsed=1.00 s\n"
+                "Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8,\n"
+                " 1024, 2048], avail mem=60.00 GB\n")
     row = dict(run_name=name, batch_size=int(get("--batch-size")), input_len=int(get("--input-len")),
                output_len=int(get("--output-len")), prefill_latency=0.012, median_decode_latency=0.003)
     Path(get("--result-filename")).write_text(json.dumps(row) + "\n")
-    return 0, "capture batch size [1, 32]"
+    return 0, log
 
 
 class Tests(unittest.TestCase):
@@ -98,6 +104,29 @@ class Tests(unittest.TestCase):
         self.assertEqual([(p.bs, p.length) for p in points if p.section == "B3"],
                          [(16, 128), (8, 256), (2, 1024), (1, 2048)])
         self.assertEqual(sum(p.bs == 1 and p.length == 2048 for p in points), 2)
+        self.assertEqual([(p.bs, p.length) for p in points if p.section == "B1"],
+                         [(1, 1024), (8, 1024), (32, 1024), (64, 1024), (128, 256), (256, 256)])
+
+    def test_graph_limits_from_log(self):
+        log = ("max_total_num_tokens=12\nmax_total_num_tokens=470000\n"
+               "Capture target decode CUDA graph begin. avail mem=70 GB\n"
+               "Capturing batches (bs=64 avail_mem=60.00 GB)\r"
+               "Capture target decode CUDA graph end. bs=[1, 2, 4, 64], elapsed=3.10 s\n"
+               "Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8, 2048], avail mem=1 GB")
+        self.assertEqual(b.graph_limits(log), dict(decode_graph_max_bs=64, prefill_graph_max_tokens=2048,
+                                                   max_total_num_tokens=470000))
+        self.assertEqual(b.graph_limits("no capture"), dict(decode_graph_max_bs=None,
+                                                            prefill_graph_max_tokens=None,
+                                                            max_total_num_tokens=None))
+
+    def test_memory_failures_are_distinguished(self):
+        p = b.plan()[0]
+        for log, reason in [("max_total_num_tokens=900\nskipping due to max batch size limit", "KV 池不足.*900.*1088"),
+                            ("torch.OutOfMemoryError: CUDA out of memory", "OOM"),
+                            ("RuntimeError: Not enough memory for KV cache", "分配 KV 池")]:
+            with self.subTest(reason=reason), patch.object(b, "execute", return_value=(0, log)):
+                with self.assertRaisesRegex(MemoryError, reason):
+                    b.attempt(p, self.models["8B"], self.flags, ["a"], self.out, 5)
 
     def test_all_and_resume(self):
         with patch.object(b, "probe", return_value=self.env), \
@@ -110,6 +139,15 @@ class Tests(unittest.TestCase):
             self.assertEqual(sum(x["status"] == "完成" for x in state.values()), 36)
             retry = state["B6_H20_32B_tp1_on_b32_l1024"]
             self.assertEqual(retry["status"], "降级")
+            self.assertIn("KV 池不足", retry["reason"])
+            first = state["B1_H20_8B_tp1_on_b1_l1024"]
+            self.assertEqual((first["decode_graph_max_bs"], first["prefill_graph_max_tokens"],
+                              first["max_total_num_tokens"]), (2, 2048, 480000))
+            self.assertIsNone(state["B5_H20_8B_tp1_off_b1_l1024"]["decode_graph_max_bs"])
+            report = (self.out / "report.md").read_text()
+            self.assertIn("| 256 / 2048 |", report)
+            self.assertIn("| 无 / 无 |", report)
+            self.assertIn("重复点 8B 1 × 2048（B2 与 B3）：Prefill 相差 0.0%", report)
             self.assertEqual(retry["row"]["batch_size"], 16)
             self.assertEqual(len(list(self.out.glob("*.jsonl"))), 9)
             self.assertEqual(sum(len(x.read_text().splitlines()) for x in self.out.glob("*.jsonl")), 32)
@@ -325,7 +363,7 @@ class Tests(unittest.TestCase):
     def test_analysis(self):
         self.args.fit_script = self.out / "convert.py"
         self.args.configs = self.out
-        self.args.decode_max, self.args.prefill_max = 256, 2048
+        self.args.decode_max = self.args.prefill_max = None
         for point in b.plan():
             b.save(self.out / (point.group + ".json"), {})
         self.args.fit_script.write_text("""
@@ -339,6 +377,8 @@ elif a[1] == 'from-model-batch':
     Path(a[a.index('-o')+1]).write_text('{}\\n' * 2 * len(Path(a[2]).read_text().splitlines()))
 else:
     assert a[1] == 'curves' and a.count('--group') == 7
+    assert a[a.index('--graph-decode-max-bs')+1] == '256'
+    assert a[a.index('--graph-prefill-max-tokens')+1] == '2048'
     out = Path(a[a.index('--out')+1])
     out.mkdir()
     (out / 'curves_report.md').write_text('test')
@@ -347,6 +387,16 @@ else:
                 patch.object(b, "execute", side_effect=fake_execute), contextlib.redirect_stdout(io.StringIO()):
             b.run(self.args, self.out)
             self.assertEqual(b.analyze(self.args, self.out), 0)
+            state = b.read(self.out / "state.json")
+            state["B1_H20_8B_tp1_on_b8_l1024"]["prefill_graph_max_tokens"] = 1024
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                b.logged_graph_limits(state, b.plan())
+            state["B1_H20_8B_tp1_on_b8_l1024"]["decode_graph_max_bs"] = 4
+            with self.assertRaisesRegex(ValueError, "b8_l1024"):
+                b.logged_graph_limits(state, b.plan())
+            del state["B1_H20_8B_tp1_on_b8_l1024"]["decode_graph_max_bs"]
+            with self.assertRaisesRegex(ValueError, "旧版"):
+                b.logged_graph_limits(state, b.plan())
 
 
 if __name__ == "__main__":

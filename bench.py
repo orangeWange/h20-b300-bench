@@ -56,7 +56,10 @@ class Point:
 
 
 def plan(extra=False):
-    points = [Point("B1", "8B", 1, b) for b in [1, 8, 32, 64, 128, 256]]
+    points = [Point("B1", "8B", 1, b) for b in [1, 8, 32, 64]]
+    # model_batch prefills the whole batch in one forward. Large batches mainly serve decode,
+    # so input 256 keeps prefill within b64 x 1024 and b256 reads as much KV as b64 x 1024.
+    points += [Point("B1", "8B", 1, b, 256) for b in (128, 256)]
     points += [Point("B2", "8B", 1, 1, n) for n in (128, 512, 2048, 8192)]
     points += [Point("B3", "8B", 1, b, n)
                for b, n in [(16, 128), (8, 256), (2, 1024), (1, 2048)]]
@@ -539,14 +542,31 @@ def result(path, p):
     return r
 
 
+def graph_limits(log):
+    """Largest decode batch and prefill token count SGLang captured, None when not logged."""
+    def largest(pattern):
+        values = [int(x) for m in re.finditer(pattern, log) for x in re.findall(r"\d+", m.group(1))]
+        return max(values) if values else None
+    kv = re.findall(r"max_total_num_tokens=(\d+)", log)
+    return dict(decode_graph_max_bs=largest(r"(?i)Capture [^\n]*?decode CUDA graph end\. bs=\[([\d,\s]*)\]"),
+                prefill_graph_max_tokens=largest(
+                    r"(?i)Capture [^\n]*?prefill CUDA graph begin\. backend=\w+, num_tokens=\[([\d,\s]*)\]"),
+                max_total_num_tokens=int(kv[-1]) if kv else None)
+
+
 def attempt(p, model, flags, ids, folder, timeout):
     output = folder / "result.jsonl"
     cmd = model_cmd(p, model, flags, output)
     rc, log = execute(cmd, folder, ids[:p.tp], timeout)
+    limits = graph_limits(log)
     if rc or not output.is_file() or not output.stat().st_size:
-        if re.search(r"cuda out of memory|OutOfMemoryError|due to max batch size limit|"
-                     r"not enough memory for.*(?:cache|kv)|out of memory.*cuda", log, re.I):
-            raise MemoryError("显存或 KV 容量不足")
+        if "due to max batch size limit" in log:
+            raise MemoryError(f"KV 池不足，model_batch 跳过此点（max_total_num_tokens="
+                              f"{limits['max_total_num_tokens']}，需要 {p.bs * (p.length + 64)}）")
+        if re.search(r"not enough memory for.*(?:cache|kv)", log, re.I):
+            raise MemoryError("显存不足以分配 KV 池")
+        if re.search(r"cuda out of memory|OutOfMemoryError|out of memory.*cuda", log, re.I):
+            raise MemoryError("CUDA 显存不足（OOM），多为整批 Prefill 激活过大")
         reason = f"SGLang 退出码 {rc}" if rc else "SGLang 正常退出但无结果"
         errors = re.findall(r"(?m)^(?:\[[^\n\]]{1,50}\]:?[ \t]*)*([A-Za-z_][\w.]{0,80}(?:Error|Exception))(?=:|$)", log)
         if errors:
@@ -555,22 +575,35 @@ def attempt(p, model, flags, ids, folder, timeout):
         if hint:
             reason += "，" + hint
         raise RuntimeError(f"{reason}，请查看 {folder / 'log.txt'}")
-    return result(output, p), [s.strip()[:500] for s in log.splitlines()
-                               if re.search(r"captur.*(?:batch size|cuda graph)|cuda_graph_max", s, re.I)][:12]
+    traces = [s.strip()[:500] for s in log.splitlines()
+              if re.search(r"captur.*(?:batch size|cuda graph)|cuda_graph_max", s, re.I)][:12]
+    return result(output, p), dict(limits, graph_log=traces)
+
+
+REPEAT = ("B2_H20_8B_tp1_on_b1_l2048", "B3_H20_8B_tp1_on_b1_l2048")
 
 
 def summarize(out, state, points):
     groups = {}
-    lines = ["# H20 实测进度", "", "耗时单位为 ms。Graph 为请求模式，实际捕获范围请核对日志。", "",
-             "| 计划 | 状态 | 实际 batch | Prefill | Decode 中位步长 | 说明 / 日志目录 |",
-             "|---|---|---:|---:|---:|---|"]
+    lines = ["# H20 实测进度", "", "耗时单位为 ms。Graph 上限取自启动日志：Decode 为捕获的最大 batch，"
+             "Prefill 为捕获的最大 token 数，“无”表示日志中没有捕获记录。", "",
+             "| 计划 | 状态 | 实际 batch | Prefill | Decode 中位步长 | Graph 上限 Decode / Prefill | 说明 / 日志目录 |",
+             "|---|---|---:|---:|---:|---|---|"]
     for name, item in state.items():
         r = item.get("row", {})
         times = [f"{r[k]*1000:.5f}" if k in r else "-" for k in ("prefill_latency", "median_decode_latency")]
+        graph = " / ".join("-" if not r else str(item.get(k) or "无")
+                           for k in ("decode_graph_max_bs", "prefill_graph_max_tokens"))
         lines.append(f"| {name} | {item['status']} | {r.get('batch_size', '-')} | "
-                     f"{times[0]} | {times[1]} | {item.get('reason','')} {item.get('folder','')} |")
+                     f"{times[0]} | {times[1]} | {graph} | {item.get('reason','')} {item.get('folder','')} |")
         if r:
             groups.setdefault(points[name].key, []).append(json.dumps(r, allow_nan=False))
+    rows = [state.get(name, {}).get("row") for name in REPEAT]
+    if all(rows):
+        diff = [abs(rows[0][k] - rows[1][k]) / min(rows[0][k], rows[1][k]) * 100
+                for k in ("prefill_latency", "median_decode_latency")]
+        lines += ["", f"重复点 8B 1 × 2048（B2 与 B3）：Prefill 相差 {diff[0]:.1f}%，Decode 相差 {diff[1]:.1f}%。"
+                  "可作为单次测量的噪声参考。"]
     for group, rows in groups.items():
         (out / (group + ".jsonl")).write_text("\n".join(rows) + "\n")
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf8")
@@ -622,17 +655,19 @@ def run(args, out):
             if p:
                 item["model"] = fingerprint(paths[p.size])
                 try:
-                    row, traces = attempt(p, paths[p.size], flags, ids, folder, args.timeout)
-                except MemoryError:
+                    row, logged = attempt(p, paths[p.size], flags, ids, folder, args.timeout)
+                except MemoryError as e:
                     if (p.section, p.tp, p.bs) != ("B6", 1, 32):
                         raise
-                    item["reason"] = f"batch 32 显存不足，改为 16。原日志 {folder.name}"
+                    item["reason"] = f"batch 32 {e}，改为 16。原日志 {folder.name}"
                     folder = Path(tempfile.mkdtemp(prefix="retry16-", dir=out))
                     item["folder"] = folder.name
-                    row, traces = attempt(dataclasses.replace(p, bs=16), paths[p.size], flags,
+                    row, logged = attempt(dataclasses.replace(p, bs=16), paths[p.size], flags,
                                           ids, folder, args.timeout)
-                item.update(row=row, graph_log=traces,
-                            status="完成" if row["batch_size"] == p.bs else "降级")
+                item.update(row=row, **logged, status="完成" if row["batch_size"] == p.bs else "降级")
+                captured = [logged["decode_graph_max_bs"], logged["prefill_graph_max_tokens"]]
+                if p.section == "B5" and any(captured):
+                    item["reason"] = (item.get("reason", "") + " 日志显示仍捕获了 Graph，请核对").strip()
             else:
                 cmd = jobs[name][1]
                 selected = ids if name == "A2_nvbandwidth" else ids[:n]
@@ -656,6 +691,31 @@ def run(args, out):
 def fingerprint(model):
     parts = [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(model.glob("*.safetensors"))]
     return hashlib.sha256(repr((str(model), sha256(model / "config.json"), parts)).encode()).hexdigest()
+
+
+def logged_graph_limits(state, points):
+    """One decode and one prefill threshold that classify every logged point correctly."""
+    decode, prefill = [], set()
+    for p in points:
+        item = state.get(p.name, {})
+        if "row" not in item:
+            continue
+        if "decode_graph_max_bs" not in item:
+            raise ValueError("结果来自旧版脚本，没有记录 Graph 上限。请按日志手动指定 --decode-max 和 --prefill-max")
+        d, n = item["decode_graph_max_bs"], item["prefill_graph_max_tokens"]
+        if p.section == "B5":
+            if d or n:
+                raise ValueError(f"{p.name} 关闭了 Graph，但日志显示仍有捕获，请核对")
+            continue
+        if not d or d < item["row"]["batch_size"]:
+            raise ValueError(f"{p.name} 的 Decode batch 不在已捕获的 Graph 内，请核对日志或手动指定 --decode-max")
+        decode.append(d)
+        prefill.add(n)
+    if not decode:
+        raise ValueError("没有开 Graph 的测点，无法从日志确定上限")
+    if len(prefill) != 1 or None in prefill:
+        raise ValueError(f"各点 Prefill Graph 上限不一致或缺失 {sorted(prefill, key=str)}，请核对日志后手动指定 --prefill-max")
+    return max(decode), prefill.pop()
 
 
 def analyze(args, out):
@@ -703,9 +763,14 @@ def analyze(args, out):
            not (out / (p.key + ".jsonl")).exists() for p in points):
         print("测点未齐，保留转换结果，未进行联合复检")
         return 2
-    if not args.configs or not args.decode_max or not args.prefill_max:
-        print("需要 --configs 及日志确认的 --decode-max 和 --prefill-max，未猜测 Graph 上限")
+    if not args.configs:
+        print("需要 --configs 指定导出的仿真器配置")
         return 2
+    if not args.decode_max or not args.prefill_max:
+        decode_max, prefill_max = logged_graph_limits(state, points)
+        args.decode_max = args.decode_max or decode_max
+        args.prefill_max = args.prefill_max or prefill_max
+        print(f"Graph 上限取自日志：Decode batch {args.decode_max}，Prefill token {args.prefill_max}")
     cmd = tool + ["curves"]
     for group, paths in mapping.items():
         cfg = args.configs.resolve() / (group + ".json")

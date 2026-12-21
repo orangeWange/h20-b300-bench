@@ -122,12 +122,12 @@ python3 -B -m unittest -v
 |---|---|
 | A1 | PATH 中的 nccl-tests all_reduce_perf，单进程 2、4、8 卡，BF16，8 KiB 至 1 GiB，每次翻倍。 |
 | A2 | PATH 中的 nvbandwidth 使用选中卡。mamf-finder.py 在首卡跑 BF16 的 4096 和 8192 组合，仅供参考。可用 MAMF_PATH 指定可信脚本绝对路径。 |
-| B1–B4 | 8B TP1 的批次、输入长度、固定 2048 token 和长上下文，共 16 点。B2 和 B3 的 1 × 2048 分别执行。 |
+| B1–B4 | 8B TP1 的批次、输入长度、固定 2048 token 和长上下文，共 16 点。B1 的 batch 1、8、32、64 输入 1024，batch 128、256 输入 256。model_batch 把整批 Prefill 放在一次前向里，大 batch 用短输入避免激活显存不足，这两点主要用于 Decode。B2 和 B3 的 1 × 2048 分别执行，报告给出两者差值作为噪声参考。 |
 | B5 | 0.6B、8B 关闭 Prefill 和 Decode CUDA Graph，共 4 点。 |
 | B6 | 32B TP1、2、4、8 各跑 batch 1 和 32。仅当 TP1 的 batch 32 明确遇到显存或 KV 限制时重试 16，报告标注实际值。 |
 | B7 | 0.6B、14B TP1 各跑 batch 1 和 32，共 4 点。 |
 
-B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16 和 safetensors，KV 使用 auto 跟随权重精度。Graph 开表示按框架默认策略请求，具体是否回退请核对启动日志。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
+B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16 和 safetensors，KV 使用 auto 跟随权重精度。Graph 开表示按框架默认策略请求。脚本从启动日志解析实际捕获的 Decode 最大 batch、Prefill 最大 token 数和 KV 池容量 max_total_num_tokens，写入 state.json 和报告。显存类失败分为 KV 池不足（model_batch 跳过）、KV 池分配失败和 CUDA OOM 三种。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
 
 可用 --models 指定模型父目录，也检查常见本地目录和 Hugging Face 缓存。校验模型结构、分片、权重类型与文件长度。只使用可信模型和依赖。请向管理员申请缺失环境，脚本不安装软件、不提权、不自动上传。可参考 [SGLang](https://github.com/sgl-project/sglang)、[NCCL Tests](https://github.com/NVIDIA/nccl-tests)、[nvbandwidth](https://github.com/NVIDIA/nvbandwidth) 和 [mamf-finder](https://github.com/stas00/ml-engineering/tree/master/compute/accelerator/benchmarks)。
 
@@ -135,7 +135,7 @@ B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.
 
 - 依据 CUDA 驱动实际可见设备选择最多 8 张 H20。排除 MIG、已有计算进程、显存占用达到 1024 MiB、利用率非零或状态不明的卡。每个子进程启动前复查。检查无法替代调度器独占分配，未设置限制时可能用到全部空闲卡。
 - 测量期间为子进程设置 Hugging Face 和 Transformers 离线模式。这些环境变量不能替代网络隔离。外部依赖可能需要已批准的本地编译缓存。仅在可信环境下执行。
-- results/report.md 汇总进度与耗时。environment.json 记录检测环境，state.json 记录逐点状态与 Graph 日志摘录。子目录中保留原始输出、命令和日志。根目录 JSONL 按模型、TP、Graph 模式拆为最多 9 份。
+- results/report.md 汇总进度与耗时。environment.json 记录检测环境，state.json 记录逐点状态、Graph 上限、KV 池容量与 Graph 日志摘录。子目录中保留原始输出、命令和日志。根目录 JSONL 按模型、TP、Graph 模式拆为最多 9 份。
 - 退出码 0 表示所选项目完成，2 表示条件不齐、缺测、降级或复检不完整，1 表示无法继续。单项失败不影响后续点。结果目录可能含机器信息和本地路径，请留在受控环境内，勿提交到公开仓库。
 
 ## 可选的校准复检
@@ -146,11 +146,10 @@ B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.
 python3 bench.py analyze --fit-script calibration/fit_step_model.py
 ~~~
 
-从仿真器导出 H20 配置到 configs，命名为 H20_0.6B_tp1.json、H20_8B_tp1.json、H20_14B_tp1.json 和 H20_32B_tp1.json、H20_32B_tp2.json、H20_32B_tp4.json、H20_32B_tp8.json。下面的两个数仅为示例，必须按实际捕获日志核实。若不同组的有效上限不同，请勿套用统一阈值。
+从仿真器导出 H20 配置到 configs，命名为 H20_0.6B_tp1.json、H20_8B_tp1.json、H20_14B_tp1.json 和 H20_32B_tp1.json、H20_32B_tp2.json、H20_32B_tp4.json、H20_32B_tp8.json。Graph 上限默认取自各点日志。开 Graph 的点须全部落在已捕获范围内，且 Prefill 上限一致，关 Graph 的点不能有捕获记录，否则停止并提示手动指定 --decode-max 和 --prefill-max。旧版脚本的结果没有记录上限，也须手动指定。
 
 ~~~bash
-python3 bench.py analyze --fit-script calibration/fit_step_model.py \
-  --configs configs --decode-max 256 --prefill-max 2048
+python3 bench.py analyze --fit-script calibration/fit_step_model.py --configs configs
 ~~~
 
 使用其他结果目录时附上相同的 --out，额外测点需附 --extra。样本和报告存放在结果目录下独立的 analysis-* 子目录。脚本不会修改仿真器内核。若没有曲线通过，可根据复检命令中记录的分组用校准工具 fit 拟合静态参数。
