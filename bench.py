@@ -18,6 +18,7 @@ import signal
 import subprocess as sp
 import sys
 import tempfile
+import time
 import uuid
 from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
@@ -79,10 +80,13 @@ def read(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def capture(cmd, timeout=25):
+def capture(cmd, timeout=25, gpu=None):
+    env = {**os.environ, **OFFLINE}
+    if gpu:
+        env["CUDA_VISIBLE_DEVICES"] = gpu
     try:
         proc = sp.run(cmd, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=timeout,
-                      env={**os.environ, **OFFLINE}, text=True, errors="replace")
+                      env=env, text=True, errors="replace")
     except (OSError, sp.TimeoutExpired) as e:
         raise RuntimeError(f"{cmd[0]} 无法运行或超时") from e
     if proc.returncode:
@@ -131,7 +135,7 @@ def inspect_cards():
         ok = bool(re.search(r"\bH20\b", name, re.I)) and mig in ("Disabled", "[N/A]", "N/A")
         idle = uid not in busy and used.isdigit() and int(used) < 1024 and util == "0"
         cards.append(dict(index=i, uid=uid, name=name, total=total, used=used, util=util,
-                          driver=driver, mig=mig, ready=ok and idle))
+                          driver=driver, mig=mig, active=uid in busy, ready=ok and idle))
     return cards
 
 
@@ -354,6 +358,40 @@ def versions():
     return info
 
 
+def compiler_hint(log):
+    for header in ("Python.h", "pyconfig.h"):
+        if re.search(r"(?:fatal error:|致命错误：)\s*" + re.escape(header) + r"[:：]", log):
+            return f"编译器无法读取 {header}，请检查与解释器匹配的 Python 开发头文件"
+    if "cannot find -l:libcuda.so.1" in log:
+        return "链接器找不到 libcuda.so.1，请检查驱动库路径"
+    return ""
+
+
+def check_runtime(uid, log_path=None):
+    # Importing Triton alone does not initialize its native CUDA helpers.
+    code = """
+import torch
+if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+    raise RuntimeError("CUDA/BF16 unavailable")
+from triton.runtime import driver
+driver.active.get_current_device()
+print(torch.version.cuda, True, True)
+"""
+    try:
+        proc = sp.run([sys.executable, "-c", code], stdout=sp.PIPE, stderr=sp.STDOUT,
+                      env={**os.environ, **OFFLINE, "CUDA_VISIBLE_DEVICES": uid},
+                      text=True, errors="replace", timeout=180)
+    except (OSError, sp.TimeoutExpired) as exc:
+        raise RuntimeError("CUDA / BF16 / Triton 检查无法运行或超时") from exc
+    if log_path:
+        log_path.write_text(proc.stdout)
+    if proc.returncode or not proc.stdout.strip().endswith("True True"):
+        reason = compiler_hint(proc.stdout) or "请检查 CUDA、BF16、Triton 和编译环境"
+        where = f"，详见 {log_path}" if log_path else ""
+        raise RuntimeError(f"运行环境检查失败，{reason}{where}")
+    return proc.stdout.strip().splitlines()[-1]
+
+
 def probe(root):
     info = versions()
     print(json.dumps(info, ensure_ascii=False))
@@ -384,16 +422,12 @@ def probe(root):
     flags = set()
     if info["sglang"] and info["torch"] and ids:
         try:
-            help_text = capture(BENCH + ["--help"], timeout=120)
+            info["torch_cuda"] = check_runtime(ids[0])
+            help_text = capture(BENCH + ["--help"], timeout=120, gpu=ids[0])
             flags = set(re.findall(r"--[a-z][a-z0-9-]*", help_text))
-            info["torch_cuda"] = capture([sys.executable, "-c",
-                "import torch; print(torch.version.cuda, torch.cuda.is_available(), torch.cuda.is_bf16_supported())"],
-                timeout=90).strip().splitlines()[-1]
-            if not info["torch_cuda"].endswith("True True"):
-                flags.clear()
         except RuntimeError as e:
-            flags.clear()
             print(e)
+            return info, ids, paths, tools, set()
     required = {"--model-path", "--batch-size", "--input-len", "--output-len", "--result-filename",
                 "--run-name", "--dtype", "--kv-cache-dtype", "--load-format"}
     if not required <= flags or not flags.intersection(("--tp", "--tp-size", "--tensor-parallel-size")):
@@ -436,11 +470,36 @@ def hardware(tools):
                           "--n", "4096", "8192", "--k", "4096", "8192", "--output-file", "mamf.txt"]
 
 
+def wait_for_idle(ids):
+    # nvidia-smi may still report the previous sample just after a worker exits.
+    # Do not change cards, relax the idle criteria or wait on an active process.
+    for retry in range(6):
+        cards = {c["uid"]: c for c in inspect_cards()}
+        pending = []
+        for uid in ids:
+            card = cards.get(uid)
+            if not card:
+                raise ValueError("选中的 H20 当前不可见，请检查设备分配")
+            if card["ready"]:
+                continue
+            info = f"CUDA {card['index']} 显存 {card['used']} MiB，利用率 {card['util']}%"
+            if card["active"]:
+                raise ValueError(f"{info}，存在计算进程，已跳过")
+            if not card["used"].isdigit() or not card["util"].isdigit():
+                raise ValueError(f"{info}，无法确认空闲，已跳过")
+            pending.append(info)
+        if not pending:
+            return
+        if retry == 5:
+            raise ValueError("复查后仍不可用，已跳过。" + " / ".join(pending))
+        if not retry:
+            print("等待 GPU 状态刷新，最多复查 5 次。" + " / ".join(pending), flush=True)
+        time.sleep(1)
+
+
 def execute(cmd, folder, ids, timeout):
     if ids:
-        ready = {c["uid"] for c in inspect_cards() if c["ready"]}
-        if not set(ids) <= ready:
-            raise ValueError("选中的 H20 已忙碌或不可用，请稍后续跑")
+        wait_for_idle(ids)
     env = {**os.environ, **OFFLINE, "CUDA_VISIBLE_DEVICES": ",".join(ids)}
     save(folder / "command.json", cmd)
     with (folder / "log.txt").open("w") as log:
@@ -488,7 +547,14 @@ def attempt(p, model, flags, ids, folder, timeout):
         if re.search(r"cuda out of memory|OutOfMemoryError|due to max batch size limit|"
                      r"not enough memory for.*(?:cache|kv)|out of memory.*cuda", log, re.I):
             raise MemoryError("显存或 KV 容量不足")
-        raise RuntimeError(f"SGLang 退出码 {rc} 或结果为空，请查看 log.txt")
+        reason = f"SGLang 退出码 {rc}" if rc else "SGLang 正常退出但无结果"
+        errors = re.findall(r"(?m)^(?:\[[^\n\]]{1,50}\]:?[ \t]*)*([A-Za-z_][\w.]{0,80}(?:Error|Exception))(?=:|$)", log)
+        if errors:
+            reason += " (" + errors[-1] + ")"
+        hint = compiler_hint(log)
+        if hint:
+            reason += "，" + hint
+        raise RuntimeError(f"{reason}，请查看 {folder / 'log.txt'}")
     return result(output, p), [s.strip()[:500] for s in log.splitlines()
                                if re.search(r"captur.*(?:batch size|cuda graph)|cuda_graph_max", s, re.I)][:12]
 

@@ -243,6 +243,72 @@ class Tests(unittest.TestCase):
                 b.execute(["never"], self.out, ["GPU-1"], 5)
             pop.assert_not_called()
 
+    def test_short_gpu_cooldown(self):
+        card = dict(uid="GPU-A", index=0, ready=False, active=False, used="20", util="15")
+        idle = dict(card, ready=True, util="0")
+        with patch.object(b, "inspect_cards", side_effect=[[card], [idle]]), \
+                patch("time.sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            b.wait_for_idle(["GPU-A"])
+            sleep.assert_called_once()
+
+    def test_busy_gpu_never_launched(self):
+        card = dict(uid="GPU-A", index=0, ready=False, active=True, used="900", util="0")
+        with patch.object(b, "inspect_cards", return_value=[card]), \
+                patch.object(b.sp, "Popen") as launch, patch("time.sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "计算进程"):
+                b.execute(["never"], self.out, ["GPU-A"], 1)
+            launch.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_utilization_never_drops(self):
+        card = dict(uid="GPU-A", index=0, ready=False, active=False, used="30", util="98")
+        with patch.object(b, "inspect_cards", return_value=[card]), \
+                patch.object(b.sp, "Popen") as launch, patch("time.sleep") as sleep, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "98%"):
+                b.execute(["never"], self.out, ["GPU-A"], 1)
+            launch.assert_not_called()
+            self.assertEqual(sleep.call_count, 5)
+
+    def test_failure_points_to_exact_log(self):
+        with patch.object(b, "execute", return_value=(1, "RuntimeError: private detail")):
+            with self.assertRaises(RuntimeError) as caught:
+                b.attempt(b.plan()[0], self.models["8B"], self.flags, ["a"], self.out, 5)
+            self.assertIn(str(self.out / "log.txt"), str(caught.exception))
+            self.assertIn("RuntimeError", str(caught.exception))
+            self.assertNotIn("private detail", str(caught.exception))
+
+    def test_ranked_gcc_error(self):
+        log = ("driver.c:9:10: fatal error: Python.h: No such file or directory\n"
+               "[rank0]: subprocess.CalledProcessError: private detail")
+        with patch.object(b, "execute", return_value=(1, log)):
+            with self.assertRaises(RuntimeError) as caught:
+                b.attempt(b.plan()[0], self.models["8B"], self.flags, ["a"], self.out, 5)
+            reason = str(caught.exception)
+            self.assertIn("Python.h", reason)
+            self.assertIn("CalledProcessError", reason)
+            self.assertNotIn("private detail", reason)
+
+    def test_probe_blocks_model_when_triton_cannot_build(self):
+        flags = ("--model-path --batch-size --input-len --output-len --result-filename "
+                 "--run-name --dtype --kv-cache-dtype --load-format --tp-size")
+        def run(cmd, **kwargs):
+            if "--help" in cmd:
+                return b.sp.CompletedProcess(cmd, 0, flags)
+            if "triton" in cmd[-1]:
+                self.assertEqual(kwargs["env"]["CUDA_VISIBLE_DEVICES"], "GPU-idle")
+                return b.sp.CompletedProcess(cmd, 1, "secret: fatal error: Python.h: No such file or directory")
+            return b.sp.CompletedProcess(cmd, 0, "13.2 True True")
+        card = dict(uid="GPU-idle", index=0, ready=True, name="H20", driver="600",
+                    used="0", total="98000", util="0")
+        output = io.StringIO()
+        with patch.object(b, "versions", return_value=self.env[0]), \
+                patch.object(b, "inspect_cards", return_value=[card]), \
+                patch.object(b.sp, "run", side_effect=run), contextlib.redirect_stdout(output):
+            self.assertFalse(b.probe(self.out)[-1])
+        self.assertIn("Python.h", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
+
     def test_empty_output_is_failure(self):
         with patch.object(b, "execute", return_value=(0, "")):
             with self.assertRaises(RuntimeError):
