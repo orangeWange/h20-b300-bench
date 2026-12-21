@@ -15,7 +15,7 @@ python3 -I -B -S setup_h20.py install
 
 安装在数据盘的 h20-bench-用户数字ID 私有子目录，模型、临时目录、下载缓存、日志和默认结果也放在该目录中。pip 25.3 和 206 个包按版本及官方 wheel 的 SHA-256 锁定，包含 SGLang 1.0.1 和 PyTorch 2.15.0。安装包约 4.1 GB，脚本要求预留 35 GiB。网络中断可重跑，已下载的完整安装包保留。若软件源缺包或证书错误，请使用管理员批准的软件源。脚本会重设子进程 HOME，原用户目录中的 pip 配置可能不再生效。
 
-安装后自动检查包依赖，在空闲卡上检查 CUDA、BF16 和 model_batch 的命令行参数。不会下载权重、启动基准、操作 Docker 或安装 A1、A2 的外部工具。成功后再分步运行以下命令。全量权重另需约 113 GB。
+安装后自动检查包依赖，在一张空闲卡上检查 CUDA、BF16、Triton 驱动初始化和 model_batch 的命令行参数。首次初始化可能调用 GCC 编译驱动扩展，需要匹配的 Python 开发头文件。不会下载权重、启动基准、操作 Docker 或安装 A1、A2 的外部工具。成功后再分步运行以下命令。全量权重另需约 113 GB。
 
 ~~~bash
 # 重新检查环境
@@ -30,11 +30,26 @@ python3 -I -B -S setup_h20.py run --only B1 B2 B3 B4 B5 B6 B7
 
 部署后继续用 setup_h20.py 调用上述命令，确保使用相同虚拟环境、缓存和工作目录。实测前确认 GPU 分配，若环境已安装但所有卡忙碌，可等卡空闲再执行 check。若需补测 A 组，先单独准备获批准的微基准工具，再执行 run --only A1 A2 --out results-hw。
 
+### 更新脚本和排查 Python.h 缺失
+
+已在独立数据盘安装上一版的用户，先下载并核验新版 setup_h20.py，再执行 `python3 -I -B -S setup_h20.py update`。它只更新数据盘内版本已知的 bench.py，先检查 SHA-256，再替换文件。继续使用原虚拟环境和权重。更新后使用新的结果目录，旧报告仍保留在原目录。
+
+如果 check 或实测提示 GCC 无法读取 Python.h 或 pyconfig.h，可在 **所有已启用的 DNF 软件源均获准使用** 的 RPM 系统上单独执行以下命令。需要系统自带的 Python 3.11、DNF download 插件、rpmkeys、rpm2cpio、GNU cpio 和 GCC。若软件源未获准，请由管理员提供可信的开发头文件目录，使用 CPATH 指定后直接运行 check。
+
+~~~bash
+python3 -I -B -S setup_h20.py headers
+python3 -I -B -S setup_h20.py check
+~~~
+
+headers 通过 dnf download 获取与解释器匹配的 python3-devel 或 python3.11-devel，不使用系统安装命令。它要求系统已有可信签名密钥，并核对签名、载荷摘要、签名密钥 ID、版本、架构和源 RPM。通过后只提取 Python 头文件，用 GCC 做语法和版本检查，再保存在数据盘私有目录 python-headers。后续 check 和 run 会在子进程的 CPATH 中加入该目录。若旧版本不在源中或检查失败，请联系管理员保留匹配版本和签名校验要求。
+
+check 的 Triton 日志为数据盘工作目录内的 triton-check.log，SGLang 接口日志为 sglang-help.log。确认环境通过、8B 权重就绪且有权使用空闲 GPU 后，再执行 `python3 -I -B -S setup_h20.py run --only B2 --out trial-b2-v2`。两个测点间若无活动计算进程但显存或利用率还未回落，脚本每秒复查一次，最多五次。发现计算进程时立即跳过。
+
 ## 直接使用 bench.py
 
 在调度器分配给你的 GPU 作业内，或已获准独占的机器上，使用普通用户和已批准的 Python 环境。建议 Python 3.10 以上。只需下载本仓库的 **bench.py**，按交付的固定提交和 SHA-256 校验后进入脚本目录。请勿把网络响应直接交给解释器。
 
-**1. 先检查。** 不下载权重，不运行压测。若有可用 GPU 和 SGLang，会调用其帮助命令并初始化 CUDA 检查 BF16。
+**1. 先检查。** 不下载权重，不运行压测。若有可用 GPU、PyTorch 和 SGLang，会初始化 CUDA 与 Triton 驱动，检查 BF16 和命令行参数。
 
 ~~~bash
 python3 bench.py check

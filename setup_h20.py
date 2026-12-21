@@ -10,15 +10,18 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
-BENCH_SHA = "0184726ce036f5232cfb5a6051bbb325929c80208b03fc693f2d446ba9d81d17"
+BENCH_SHA = "7b6a0e05b245c51d87ff5686612909683d6198999924890fb2fc30f44c34d380"
+PREVIOUS_BENCH_SHA = "0184726ce036f5232cfb5a6051bbb325929c80208b03fc693f2d446ba9d81d17"
 BENCH_URL = ("https://raw.githubusercontent.com/orangeWange/h20-b300-bench/"
-             "f2cae4e5c0c63065407d24c66a3ca42622878a18/bench.py")
+             "ec4fbf1b52680339729c7def212b504edacb67b5/bench.py")
 PIP = "pip==25.3 --hash=sha256:9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd\n"
 MARKER = "h20-private-venv-1\n"
 
@@ -114,7 +117,7 @@ def checked_bench(root):
 def prepare_bench(root):
     data = checked_bench(root)
     if data is None:
-        print("未找到匹配版本的 bench.py，从 GitHub 获取已固定的版本", flush=True)
+        print("未找到匹配版本的 bench.py，从 GitHub 下载并核对已固定的 SHA-256", flush=True)
         with urllib.request.urlopen(BENCH_URL, timeout=60) as response:
             data = response.read(200001)
     if hashlib.sha256(data).hexdigest() != BENCH_SHA:
@@ -124,8 +127,109 @@ def prepare_bench(root):
     temp.replace(root / "bench.py")
 
 
+def update_bench(root):
+    path = root / "bench.py"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("原脚本不存在或为链接，已停止")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest == BENCH_SHA:
+        print("实测脚本已经是本版本")
+        return
+    if digest != PREVIOUS_BENCH_SHA:
+        raise RuntimeError("原脚本不是已知版本，为避免覆盖本地修改，已停止")
+    prepare_bench(root)
+    print("已更新数据盘 bench.py，未修改依赖、模型或旧报告。请用新的 --out 目录实测。")
+
+
 def call(cmd, root, env, **kwargs):
     return subprocess.run([str(s) for s in cmd], cwd=root, env=env, check=True, **kwargs)
+
+
+def use_headers(root, env):
+    inc = root / "python-headers"
+    if not inc.exists() and not inc.is_symlink():
+        return
+    private_folder(inc)
+    for name in ("Python.h", "pyconfig.h"):
+        if (inc / name).is_symlink() or not (inc / name).is_file():
+            raise RuntimeError(f"私有头文件不完整，缺少 {name}")
+    env["CPATH"] = str(inc) + (os.pathsep + env["CPATH"] if env.get("CPATH") else "")
+    print("私有 Python 头文件", inc, flush=True)
+
+
+def verify_package(base, package, verification):
+    original, candidate = base.split("|"), package.split("|")
+    if (len(original) != 4 or len(candidate) != 4 or
+            candidate[0] not in ("python3-devel", "python3.11-devel") or
+            candidate[1:3] != original[1:3]):
+        raise RuntimeError("开发包名称、版本、架构或源 RPM 不匹配")
+    key = re.search(r"Key ID ([a-f0-9]{16})$", original[3], re.I)
+    signer = re.search(r"Key ID ([a-f0-9]{16})$", candidate[3], re.I)
+    signatures = re.findall(r"Signature, key ID ([a-f0-9]{8,16}): OK\s*$", verification, re.I | re.M)
+    if (not key or not signer or key[1].lower() != signer[1].lower() or
+            not any(key[1].lower().endswith(k.lower()) for k in signatures) or
+            not re.search(r"Payload SHA(?:256|384|512) digest: OK\s*$", verification, re.I | re.M)):
+        raise RuntimeError("RPM 缺少有效签名、载荷校验或与系统 Python 相同的签名密钥")
+
+
+def prepare_headers(root, env):
+    dest = root / "python-headers"
+    if dest.exists() or dest.is_symlink():
+        use_headers(root, env)
+        return
+    # Use the system Python RPM database and existing trust store only.
+    env = {**env, "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    fmt = "%{NAME}|%{VERSION}-%{RELEASE}.%{ARCH}|%{SOURCERPM}|%{RSAHEADER:pgpsig}"
+    def output(*cmd):
+        return call(cmd, root, env, stdout=subprocess.PIPE, text=True, timeout=60).stdout.strip()
+    base = output("rpm", "-qf", "--qf", fmt, str(Path(sys.executable).resolve()))
+    parts = base.split("|")
+    if (len(parts) != 4 or parts[0] not in ("python3", "python3.11") or
+            not parts[1].startswith(platform.python_version() + "-") or
+            not re.fullmatch(r"[0-9.]+-[A-Za-z0-9_.+~]+\.x86_64", parts[1])):
+        raise RuntimeError("当前解释器不是支持的系统 Python RPM")
+    with tempfile.TemporaryDirectory(dir=root / "tmp") as tmp:
+        work = Path(tmp)
+        dnf = ["dnf", "--assumeno", "--setopt=install_weak_deps=False"]
+        for name in ("cachedir", "persistdir", "logdir"):
+            (work / name).mkdir(mode=0o700)
+            dnf.append(f"--setopt={name}={work / name}")
+        for name in ("python3-devel", "python3.11-devel"):
+            spec = name + "-" + parts[1]
+            print("从已启用的系统源下载", spec, flush=True)
+            try:
+                call(dnf + ["download", "--destdir", work, spec], work, env, timeout=600)
+            except subprocess.CalledProcessError:
+                if list(work.glob("*.rpm")):
+                    raise
+                continue
+            if list(work.glob("*.rpm")):
+                break
+        packages = list(work.glob("*.rpm"))
+        if len(packages) != 1 or packages[0].is_symlink() or not packages[0].is_file():
+            raise RuntimeError("未取得唯一匹配的开发包，请联系管理员核对已批准的软件源和版本")
+        rpm = packages[0]
+        verification = output("rpmkeys", "--checksig", "--verbose", rpm)
+        verify_package(base, output("rpm", "-qp", "--qf", fmt, rpm), verification)
+        print("开发包版本、源包、签名和载荷校验通过，仅提取头文件", flush=True)
+        with (work / "payload.cpio").open("x+b") as archive:
+            call(["rpm2cpio", rpm], work, env, stdout=archive, timeout=60)
+            archive.seek(0)
+            call(["cpio", "-id", "--no-absolute-filenames", "--no-preserve-owner",
+                  "./usr/include/python3.11/*", "usr/include/python3.11/*"],
+                 work, env, stdin=archive, timeout=60)
+        inc = work / "usr/include/python3.11"
+        if not inc.is_dir() or inc.resolve() != inc or any(p.is_symlink() for p in inc.rglob("*")):
+            raise RuntimeError("开发包中的头文件目录缺失或含链接，停止使用")
+        inc.chmod(0o700)
+        source = ("#include <Python.h>\n#if PY_VERSION_HEX != " + hex(sys.hexversion)
+                  + "\n#error Python_version_mismatch\n#endif\n")
+        call(["gcc", "-x", "c", "-fsyntax-only", "-I", inc, "-"], work, env,
+             input=source, text=True, timeout=60)
+        if not all((inc / f).is_file() for f in ("Python.h", "pyconfig.h")):
+            raise RuntimeError("开发包缺少必需的 Python.h 或 pyconfig.h")
+        inc.rename(dest)
+    print("私有头文件已准备好，未安装系统软件包。请执行 check。")
 
 
 def activate(root, env):
@@ -203,10 +307,11 @@ print("可见卡", len(cards), "空闲 H20", len(free), flush=True)
 if not free:
     sys.exit("没有空闲 H20，环境已安装。请在获分配的空闲卡上重试 check")
 os.environ["CUDA_VISIBLE_DEVICES"] = free[0]["uid"]
-import torch
-if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-    sys.exit("当前 PyTorch 无法使用 CUDA 或 BF16，请核对驱动和设备权限")
-print("CUDA", torch.version.cuda, torch.cuda.get_device_name(0), "BF16 可用", flush=True)
+try:
+    runtime = b["check_runtime"](free[0]["uid"], Path("triton-check.log"))
+except RuntimeError as e:
+    sys.exit(str(e))
+print("CUDA / 可用 / BF16", runtime, "Triton 驱动初始化通过", flush=True)
 p = subprocess.run([sys.executable, "-m", "sglang.benchmark.model_batch", "--help"],
                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=180)
 Path("sglang-help.log").write_text(p.stdout)
@@ -234,12 +339,12 @@ for t in b["TOOLS"]:
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=["install", "check", "download", "run", "plan"])
+    parser.add_argument("action", choices=["install", "check", "download", "run", "plan", "update", "headers"])
     parser.add_argument("--allow-root", action="store_true", help="仅用于获准使用 root 的受控环境")
     parser.add_argument("--disk", default=os.environ.get("H20_DISK"), help="数据盘挂载点，优先于 H20_DISK")
     args, more = parser.parse_known_args()
-    if args.action in ("install", "check") and more:
-        parser.error("install/check 不接受附加参数")
+    if args.action in ("install", "check", "update", "headers") and more:
+        parser.error("install/check/update/headers 不接受附加参数")
     if not os.geteuid() and not args.allow_root:
         parser.error("建议使用普通用户。若已获准使用 root，请显式附加 --allow-root")
     if not os.geteuid():
@@ -253,11 +358,18 @@ def main():
     print("私有目录", root, "剩余 %.1f GB" % (shutil.disk_usage(root).free / 1e9), flush=True)
     with (root / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == "update":
+            update_bench(root)
+            return
         env = environment(root)
+        if args.action == "headers":
+            prepare_headers(root, env)
+            return
         py = install(root, env) if args.action == "install" else activate(root, env)
         if hashlib.sha256((root / "bench.py").read_bytes()).hexdigest() != BENCH_SHA:
-            raise RuntimeError("数据盘 bench.py 版本不符，请重新执行 install")
+            raise RuntimeError("数据盘 bench.py 版本不符，请先执行 update")
         if args.action in ("install", "check", "run"):
+            use_headers(root, env)
             configure_cuda(root, env)
         if args.action in ("install", "check"):
             env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import hashlib
 import os
+import runpy
 from pathlib import Path
 import tempfile
 import unittest
@@ -126,6 +127,25 @@ class SetupTests(unittest.TestCase):
             setup.configure_cuda(self.disk, env)
         self.assertEqual(env["CUDA_PATH"], str(explicit))
 
+    def test_update_checks_original_and_download(self):
+        root = setup.workspace(self.disk, True)
+        path = root / "bench.py"
+        path.write_bytes(b"edited locally")
+        with self.assertRaises(RuntimeError):
+            setup.update_bench(root)
+        self.assertEqual(path.read_bytes(), b"edited locally")
+        previous = hashlib.sha256(path.read_bytes()).hexdigest()
+        with patch.object(setup, "PREVIOUS_BENCH_SHA", previous):
+            with patch.object(setup, "checked_bench", return_value=None), \
+                    patch.object(setup.urllib.request, "urlopen", return_value=io.BytesIO(b"wrong")), \
+                    self.assertRaises(RuntimeError):
+                setup.update_bench(root)
+            self.assertEqual(path.read_bytes(), b"edited locally")
+            with contextlib.redirect_stdout(io.StringIO()):
+                setup.update_bench(root)
+                setup.update_bench(root)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), setup.BENCH_SHA)
+
     def test_pinned_wheels(self):
         lines = setup.WHEELS.splitlines()
         self.assertEqual(len(lines), 206)
@@ -133,6 +153,92 @@ class SetupTests(unittest.TestCase):
         for line in lines:
             self.assertRegex(line, r"^[a-z0-9-]+==[0-9a-z.]+( --hash=sha256:[0-9a-f]{64})+$")
         compile(setup.VERIFY, "verify", "exec")
+
+    def test_check_stops_before_sglang_on_triton_failure(self):
+        def failed(uid, log):
+            self.assertEqual(uid, "GPU-idle")
+            self.assertEqual(log, Path("triton-check.log"))
+            raise RuntimeError("Python.h")
+        bench = dict(inspect_cards=lambda: [dict(ready=True, uid="GPU-idle")],
+                     versions=dict, check_runtime=failed)
+        with patch.dict(os.environ), patch.object(runpy, "run_path", return_value=bench), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, "Python.h"):
+            exec(setup.VERIFY, {})
+
+    def test_headers_require_signed_matching_package(self):
+        base = "python3|3.11.6-9.os.x86_64|python-3.11.6-9.os.src.rpm|RSA/SHA256, Key ID 01234567abcdef12"
+        devel = base.replace("python3|", "python3-devel|")
+        sig = "    Header V4 RSA/SHA256 Signature, key ID abcdef12: OK\n    Payload SHA256 digest: OK\n"
+        for bad, package in [(sig.replace("OK", "NOKEY"), devel), ("digests OK", devel),
+                             (sig, devel.replace("9.os", "8.os")), (sig, base),
+                             (sig, devel.replace("src.rpm", "other.src.rpm")),
+                             (sig, devel.replace("01234567", "11234567"))]:
+            with self.subTest(bad=bad, package=package), self.assertRaises(RuntimeError):
+                setup.verify_package(base, package, bad)
+        setup.verify_package(base, devel, sig)
+
+    def test_headers_used_only_from_private_directory(self):
+        env = {"CPATH": "/trusted"}
+        setup.use_headers(self.disk, env)
+        self.assertEqual(env["CPATH"], "/trusted")
+        inc = self.disk / "python-headers"
+        inc.mkdir(mode=0o700)
+        (inc / "Python.h").touch()
+        with self.assertRaises(RuntimeError):
+            setup.use_headers(self.disk, env)
+        (inc / "pyconfig.h").touch()
+        setup.use_headers(self.disk, env)
+        self.assertEqual(env["CPATH"], str(inc) + ":/trusted")
+        inc.chmod(0o755)
+        with self.assertRaises(RuntimeError):
+            setup.use_headers(self.disk, {})
+
+    def test_header_staging_and_failure_cleanup(self):
+        root = setup.workspace(self.disk, True)
+        env = setup.environment(root)
+        base = "python3|3.11.6-9.os.x86_64|python-3.11.6-9.os.src.rpm|RSA/SHA256, Key ID 01234567abcdef12"
+        def simulate(cmd, work, env, **opts):
+            output = ""
+            if cmd[0] == "rpm":
+                output = base if "-qf" in cmd else base.replace("python3|", "python3-devel|")
+            elif cmd[0] == "dnf":
+                self.assertEqual(work.parent, root / "tmp")
+                self.assertIn("download", cmd)
+                self.assertNotIn("install", cmd)
+                self.assertIn("--setopt=cachedir=" + str(work / "cachedir"), cmd)
+                if failure == "missing" or cmd[-1] != "python3-devel-3.11.6-9.os.x86_64":
+                    raise subprocess.CalledProcessError(1, cmd)
+                (work / "package.rpm").touch()
+            elif cmd[0] == "rpmkeys":
+                output = "Header V4 RSA/SHA256 Signature, key ID abcdef12: OK\nPayload SHA256 digest: OK\n"
+                if failure == "unsigned":
+                    output = "digests OK"
+            elif cmd[0] == "rpm2cpio":
+                self.assertNotEqual(failure, "unsigned")
+            elif cmd[0] == "cpio":
+                inc = work / "usr/include/python3.11"
+                inc.mkdir(parents=True)
+                (inc / "Python.h").touch()
+                (inc / "pyconfig.h").touch()
+            elif cmd[0] == "gcc":
+                if failure == "compiler":
+                    raise subprocess.CalledProcessError(1, cmd)
+            else:
+                self.fail(str(cmd))
+            return subprocess.CompletedProcess(cmd, 0, output)
+        with patch.object(setup, "call", side_effect=simulate), \
+                patch.object(setup.platform, "python_version", return_value="3.11.6"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for failure in ("missing", "unsigned", "compiler"):
+                with self.subTest(failure=failure), self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                    setup.prepare_headers(root, env)
+                self.assertFalse((root / "python-headers").exists())
+                self.assertEqual(list((root / "tmp").iterdir()), [])
+            failure = None
+            setup.prepare_headers(root, env)
+            self.assertTrue((root / "python-headers/Python.h").is_file())
+            self.assertEqual((root / "python-headers").stat().st_mode & 0o777, 0o700)
 
 
 if __name__ == "__main__":
