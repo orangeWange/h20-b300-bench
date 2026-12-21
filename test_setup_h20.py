@@ -194,20 +194,40 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             setup.use_headers(self.disk, {})
 
+    def test_explicit_header_release_preserves_python_source_and_signer(self):
+        base = "python3|3.11.6-9.os4.x86_64|python3.11-3.11.6-9.os4.src.rpm|RSA/SHA256, Key ID 01234567abcdef12"
+        expected = base.replace("9.os4", "10.os4.1")
+        self.assertEqual(setup.header_target(base, None), base)
+        self.assertEqual(setup.header_target(base, "10.os4.1"), expected)
+        for release in ("", "8.os4", "10.os5", "10.os4*", "../file", "10.os4.x86_64", "10.os4\n"):
+            with self.subTest(release=release), self.assertRaises(RuntimeError):
+                setup.header_target(base, release)
+        with self.assertRaises(RuntimeError):
+            setup.header_target(base.replace("9.os4.src", "7.os4.src"), "10.os4")
+
+    def test_headers_release_only_used_for_headers(self):
+        with patch.object(sys, "argv", ["setup_h20.py", "check", "--header-release", "10.os4",
+                                       "--disk", str(self.disk), "--allow-root"]), \
+                patch.object(os, "umask"), patch.object(setup, "target", side_effect=AssertionError), \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            setup.main()
+        self.assertIn("--header-release", errors.getvalue())
+
     def test_header_staging_and_failure_cleanup(self):
         root = setup.workspace(self.disk, True)
         env = setup.environment(root)
         base = "python3|3.11.6-9.os.x86_64|python-3.11.6-9.os.src.rpm|RSA/SHA256, Key ID 01234567abcdef12"
         def simulate(cmd, work, env, **opts):
             output = ""
+            target = base.replace("9.os", "10.os") if release else base
             if cmd[0] == "rpm":
-                output = base if "-qf" in cmd else base.replace("python3|", "python3-devel|")
+                output = base if "-qf" in cmd else target.replace("python3|", "python3-devel|")
             elif cmd[0] == "dnf":
                 self.assertEqual(work.parent, root / "tmp")
                 self.assertIn("download", cmd)
                 self.assertNotIn("install", cmd)
                 self.assertIn("--setopt=cachedir=" + str(work / "cachedir"), cmd)
-                if failure == "missing" or cmd[-1] != "python3-devel-3.11.6-9.os.x86_64":
+                if failure == "missing" or cmd[-1] != "python3-devel-" + target.split("|")[1]:
                     raise subprocess.CalledProcessError(1, cmd)
                 (work / "package.rpm").touch()
             elif cmd[0] == "rpmkeys":
@@ -224,21 +244,28 @@ class SetupTests(unittest.TestCase):
             elif cmd[0] == "gcc":
                 if failure == "compiler":
                     raise subprocess.CalledProcessError(1, cmd)
+            elif cmd[0] == root / "venv/bin/python3":
+                if failure == "abi":
+                    raise subprocess.CalledProcessError(1, cmd)
             else:
                 self.fail(str(cmd))
             return subprocess.CompletedProcess(cmd, 0, output)
         with patch.object(setup, "call", side_effect=simulate), \
+                patch.object(setup, "activate", return_value=root / "venv/bin/python3"), \
                 patch.object(setup.platform, "python_version", return_value="3.11.6"), \
                 contextlib.redirect_stdout(io.StringIO()):
-            for failure in ("missing", "unsigned", "compiler"):
+            for failure in ("missing", "unsigned", "compiler", "abi"):
+                release = "10.os" if failure == "abi" else None
                 with self.subTest(failure=failure), self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
-                    setup.prepare_headers(root, env)
+                    setup.prepare_headers(root, env, release)
                 self.assertFalse((root / "python-headers").exists())
                 self.assertEqual(list((root / "tmp").iterdir()), [])
             failure = None
-            setup.prepare_headers(root, env)
+            setup.prepare_headers(root, env, release)
             self.assertTrue((root / "python-headers/Python.h").is_file())
             self.assertEqual((root / "python-headers").stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(RuntimeError):
+                setup.prepare_headers(root, env, "11.os")
 
 
 if __name__ == "__main__":

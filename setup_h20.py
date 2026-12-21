@@ -172,10 +172,74 @@ def verify_package(base, package, verification):
         raise RuntimeError("RPM 缺少有效签名、载荷校验或与系统 Python 相同的签名密钥")
 
 
-def prepare_headers(root, env):
+def header_target(base, release):
+    """Choose one explicit RPM build while retaining the CPython and distro versions."""
+    if release is None:
+        return base
+    name, build, source, key = base.split("|")
+    version, old = build.removesuffix(".x86_64").split("-", 1)
+    pattern = r"([0-9]{1,9})\.([a-zA-Z][a-zA-Z0-9]*)(?:\.[0-9]{1,9})*"
+    current = re.fullmatch(pattern, old)
+    candidate = re.fullmatch(pattern, release)
+    if (not current or not candidate or current[2] != candidate[2] or
+            not source.endswith(f"-{version}-{old}.src.rpm")):
+        raise RuntimeError("只接受同一发行版、同一 Python 版本的开发包构建号")
+    def order(value):
+        first, distro, *suffix = value.split(".")
+        return tuple(map(int, [first, *suffix]))
+    if order(release) <= order(old):
+        raise RuntimeError("指定的构建号须高于本机构建号，精确匹配请省略 --header-release")
+    src = source.removesuffix(old + ".src.rpm") + release + ".src.rpm"
+    return "|".join([name, f"{version}-{release}.x86_64", src, key])
+
+
+PROBE_C = r"""
+#include <Python.h>
+#if PY_VERSION_HEX != EXPECTED_VERSION
+#error Python_version_mismatch
+#endif
+static PyObject *sizes(PyObject *self, PyObject *unused) {
+    return Py_BuildValue("(nnnnn)", (Py_ssize_t)sizeof(void *), (Py_ssize_t)sizeof(PyObject),
+                         (Py_ssize_t)sizeof(PyListObject), (Py_ssize_t)sizeof(PyDictObject),
+                         (Py_ssize_t)sizeof(PyFloatObject));
+}
+static PyMethodDef methods[] = {
+    {"sizes", sizes, METH_NOARGS, NULL},
+    {NULL, NULL, 0, NULL}
+};
+static struct PyModuleDef module = {
+    PyModuleDef_HEAD_INIT, "_header_probe", NULL, -1, methods
+};
+PyMODINIT_FUNC PyInit__header_probe(void) { return PyModule_Create(&module); }
+"""
+
+PROBE_PY = r"""
+import importlib.util, struct, sys
+spec = importlib.util.spec_from_file_location("_header_probe", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+expected = (struct.calcsize("P"), *(t.__basicsize__ for t in (object, list, dict, float)))
+if module.sizes() != expected or sys.hexversion != int(sys.argv[2]):
+    sys.exit("当前虚拟环境与开发头文件的版本或对象大小不一致")
+"""
+
+
+def probe_headers(root, work, inc, env):
+    py = activate(root, env.copy())
+    extension = work / "_header_probe.so"
+    call(["gcc", "-shared", "-fPIC", "-I", inc, "-DEXPECTED_VERSION=" + hex(sys.hexversion),
+          "-x", "c", "-", "-o", extension], work, env, input=PROBE_C, text=True, timeout=60)
+    call([py, "-I", "-B", "-c", PROBE_PY, extension, sys.hexversion], work, env, timeout=60)
+    print("已用现有虚拟环境加载测试扩展，版本和基础对象大小检查通过。")
+
+
+def prepare_headers(root, env, release=None):
     dest = root / "python-headers"
     if dest.exists() or dest.is_symlink():
         use_headers(root, env)
+        marker = dest / ".rpm-release"
+        if release is not None and (not marker.is_file() or marker.read_text() != release):
+            raise RuntimeError("现有头文件与指定构建号不符，未覆盖")
         return
     # Use the system Python RPM database and existing trust store only.
     env = {**env, "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
@@ -188,6 +252,10 @@ def prepare_headers(root, env):
             not parts[1].startswith(platform.python_version() + "-") or
             not re.fullmatch(r"[0-9.]+-[A-Za-z0-9_.+~]+\.x86_64", parts[1])):
         raise RuntimeError("当前解释器不是支持的系统 Python RPM")
+    expected = header_target(base, release)
+    build = expected.split("|")[1]
+    if release is not None:
+        print("本机 Python", parts[1], "仅试用指定开发头文件", build, flush=True)
     with tempfile.TemporaryDirectory(dir=root / "tmp") as tmp:
         work = Path(tmp)
         dnf = ["dnf", "--assumeno", "--setopt=install_weak_deps=False"]
@@ -195,7 +263,7 @@ def prepare_headers(root, env):
             (work / name).mkdir(mode=0o700)
             dnf.append(f"--setopt={name}={work / name}")
         for name in ("python3-devel", "python3.11-devel"):
-            spec = name + "-" + parts[1]
+            spec = name + "-" + build
             print("从已启用的系统源下载", spec, flush=True)
             try:
                 call(dnf + ["download", "--destdir", work, spec], work, env, timeout=600)
@@ -207,10 +275,10 @@ def prepare_headers(root, env):
                 break
         packages = list(work.glob("*.rpm"))
         if len(packages) != 1 or packages[0].is_symlink() or not packages[0].is_file():
-            raise RuntimeError("未取得唯一匹配的开发包，请联系管理员核对已批准的软件源和版本")
+            raise RuntimeError("未取得唯一匹配的开发包，请核对已批准源中的可用构建号")
         rpm = packages[0]
         verification = output("rpmkeys", "--checksig", "--verbose", rpm)
-        verify_package(base, output("rpm", "-qp", "--qf", fmt, rpm), verification)
+        verify_package(expected, output("rpm", "-qp", "--qf", fmt, rpm), verification)
         print("开发包版本、源包、签名和载荷校验通过，仅提取头文件", flush=True)
         with (work / "payload.cpio").open("x+b") as archive:
             call(["rpm2cpio", rpm], work, env, stdout=archive, timeout=60)
@@ -222,12 +290,10 @@ def prepare_headers(root, env):
         if not inc.is_dir() or inc.resolve() != inc or any(p.is_symlink() for p in inc.rglob("*")):
             raise RuntimeError("开发包中的头文件目录缺失或含链接，停止使用")
         inc.chmod(0o700)
-        source = ("#include <Python.h>\n#if PY_VERSION_HEX != " + hex(sys.hexversion)
-                  + "\n#error Python_version_mismatch\n#endif\n")
-        call(["gcc", "-x", "c", "-fsyntax-only", "-I", inc, "-"], work, env,
-             input=source, text=True, timeout=60)
         if not all((inc / f).is_file() for f in ("Python.h", "pyconfig.h")):
             raise RuntimeError("开发包缺少必需的 Python.h 或 pyconfig.h")
+        probe_headers(root, work, inc, env)
+        (inc / ".rpm-release").write_text(build.removesuffix(".x86_64").split("-", 1)[1])
         inc.rename(dest)
     print("私有头文件已准备好，未安装系统软件包。请执行 check。")
 
@@ -342,7 +408,10 @@ def main():
     parser.add_argument("action", choices=["install", "check", "download", "run", "plan", "update", "headers"])
     parser.add_argument("--allow-root", action="store_true", help="仅用于获准使用 root 的受控环境")
     parser.add_argument("--disk", default=os.environ.get("H20_DISK"), help="数据盘挂载点，优先于 H20_DISK")
+    parser.add_argument("--header-release", help="仅 headers 使用，显式试用同版本的较新 RPM 构建号")
     args, more = parser.parse_known_args()
+    if args.header_release is not None and args.action != "headers":
+        parser.error("--header-release 仅用于 headers")
     if args.action in ("install", "check", "update", "headers") and more:
         parser.error("install/check/update/headers 不接受附加参数")
     if not os.geteuid() and not args.allow_root:
@@ -363,7 +432,7 @@ def main():
             return
         env = environment(root)
         if args.action == "headers":
-            prepare_headers(root, env)
+            prepare_headers(root, env, args.header_release)
             return
         py = install(root, env) if args.action == "install" else activate(root, env)
         if hashlib.sha256((root / "bench.py").read_bytes()).hexdigest() != BENCH_SHA:
