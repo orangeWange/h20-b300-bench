@@ -18,10 +18,10 @@ import sys
 import tempfile
 import urllib.request
 
-BENCH_SHA = "7b6a0e05b245c51d87ff5686612909683d6198999924890fb2fc30f44c34d380"
-PREVIOUS_BENCH_SHA = "0184726ce036f5232cfb5a6051bbb325929c80208b03fc693f2d446ba9d81d17"
+BENCH_SHA = "d61a1ab2ec731bc64547d9bd0ac1cba848ba043dde98bb355865c1fab1ea1007"
+PREVIOUS_BENCH_SHA = "7b6a0e05b245c51d87ff5686612909683d6198999924890fb2fc30f44c34d380"
 BENCH_URL = ("https://raw.githubusercontent.com/orangeWange/h20-b300-bench/"
-             "ec4fbf1b52680339729c7def212b504edacb67b5/bench.py")
+             "f7271e588aca9f8b4b91dfa58c16d44d9701319e/bench.py")
 PIP = "pip==25.3 --hash=sha256:9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd\n"
 MARKER = "h20-private-venv-1\n"
 SYSTEM_INCLUDE = Path("/usr/include/python3.11")
