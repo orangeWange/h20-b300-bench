@@ -55,7 +55,14 @@ class Point:
         return f"{self.section}_{self.key}_b{self.bs}_l{self.length}"
 
 
-def plan(extra=False):
+# B8: long-context decode across models and batches so the KV read rate is testable.
+# Each point prefills at most 65536 tokens in one forward, the largest single prefill B1/B4 ran.
+LONG_CONTEXT = [("0.6B", 1, 1, 16384), ("0.6B", 1, 1, 65536), ("0.6B", 1, 16, 4096),
+                ("8B", 1, 4, 16384), ("8B", 1, 16, 4096), ("14B", 1, 1, 16384),
+                ("32B", 2, 1, 16384), ("32B", 2, 1, 65536), ("32B", 2, 4, 16384)]
+
+
+def plan(extra=False, long_context=False):
     points = [Point("B1", "8B", 1, b) for b in [1, 8, 32, 64]]
     # model_batch prefills the whole batch in one forward. Large batches mainly serve decode,
     # so input 256 keeps prefill within b64 x 1024 and b256 reads as much KV as b64 x 1024.
@@ -70,6 +77,8 @@ def plan(extra=False):
     if extra:
         points += [Point("B1", "8B", 1, 16)]
         points += [Point("B6", "32B", t, 128) for t in (1, 2, 4, 8)]
+    if long_context:
+        points += [Point("B8", s, t, b, n) for s, t, b, n in LONG_CONTEXT]
     return points
 
 
@@ -614,7 +623,7 @@ def run(args, out):
     info, ids, paths, tools, flags = probe(args.models)
     if not ids:
         raise RuntimeError("未找到空闲 H20，未执行任何压测")
-    points = {p.name: p for p in plan(args.extra) if p.section in args.only}
+    points = {p.name: p for p in plan(args.extra, "B8" in args.only) if p.section in args.only}
     jobs = {key: (n, cmd) for key, n, cmd in hardware(tools) if key[:2] in args.only}
     state = read(out / "state.json") if (out / "state.json").exists() else {}
     # Do not mix devices, model revisions, tool paths or software on resume.
@@ -728,7 +737,7 @@ def analyze(args, out):
     can_disable = "--no-cuda-graph" in capture(tool + ["from-model-batch", "--help"])
     curves = "curves" in capture(tool + ["--help"])
     mapping = {}
-    points = plan(args.extra)
+    points = plan(args.extra, any(name.startswith("B8_") for name in state))
     if set(state) - {p.name for p in points} - {k for k, _, _ in hardware(dict.fromkeys(TOOLS))}:
         raise ValueError("实测包含额外测点，请给 analyze 加 --extra 或检查计划")
     for key, group in dict((p.key, p.group) for p in points).items():
@@ -807,7 +816,8 @@ def main():
     parser.add_argument("--sizes", choices=SIZES, nargs="+", default=list(SIZES), help="只下载这些型号")
     parser.add_argument("--out", type=Path, default=Path("results"), help="本地结果目录，可续跑")
     sections = ["A1", "A2"] + [f"B{i}" for i in range(1, 8)]
-    parser.add_argument("--only", nargs="+", choices=sections, default=sections, help="实测分组")
+    parser.add_argument("--only", nargs="+", choices=sections + ["B8"], default=sections,
+                        help="实测分组；B8 长上下文补测须显式指定")
     parser.add_argument("--extra", action="store_true", help="增加 B1 batch 16 和 B6 batch 128")
     parser.add_argument("--timeout", type=positive, default=1800, help="每项超时秒数")
     parser.add_argument("--fit-script", type=Path, help="外部校准脚本")
@@ -819,7 +829,7 @@ def main():
         for key, n, _ in hardware(dict.fromkeys(TOOLS)):
             if key[:2] in args.only:
                 print(key, f"至少 {n} 卡")
-        selected = [p for p in plan(args.extra) if p.section in args.only]
+        selected = [p for p in plan(args.extra, "B8" in args.only) if p.section in args.only]
         print(*(p.name for p in selected), sep="\n")
         print(f"模型测点共 {len(selected)} 个")
         return 0

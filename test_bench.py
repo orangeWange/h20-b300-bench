@@ -101,6 +101,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(points), 32)
         self.assertEqual(len({p.name for p in points}), 32)
         self.assertEqual(len(b.plan(True)), 37)
+        long = [p for p in b.plan(long_context=True) if p.section == "B8"]
+        self.assertEqual(len(long), 9)
+        self.assertEqual(len({p.name for p in b.plan(True, True)}), 46)
+        self.assertTrue(all(p.bs * p.length <= 65536 for p in long))
+        self.assertEqual({p.group for p in long},
+                         {"H20_0.6B_tp1", "H20_8B_tp1", "H20_14B_tp1", "H20_32B_tp2"})
         self.assertEqual([(p.bs, p.length) for p in points if p.section == "B3"],
                          [(16, 128), (8, 256), (2, 1024), (1, 2048)])
         self.assertEqual(sum(p.bs == 1 and p.length == 2048 for p in points), 2)

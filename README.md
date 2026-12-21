@@ -110,6 +110,8 @@ python3 bench.py plan
 python3 bench.py run --only B7 --out results-b7
 # 只测通信和硬件
 python3 bench.py run --only A1 A2 --out results-hw
+# 长上下文补测（KV 读取带宽）
+python3 bench.py run --only B8 --out results-b8
 # 全量加测 B1 batch 16 和 B6 各 TP 的 batch 128
 python3 bench.py run --extra --out results-extra
 # 测试脚本自身，不需要 GPU 和模型
@@ -126,6 +128,7 @@ python3 -B -m unittest -v
 | B5 | 0.6B、8B 关闭 Prefill 和 Decode CUDA Graph，共 4 点。 |
 | B6 | 32B TP1、2、4、8 各跑 batch 1 和 32。仅当 TP1 的 batch 32 明确遇到显存或 KV 限制时重试 16，报告标注实际值。 |
 | B7 | 0.6B、14B TP1 各跑 batch 1 和 32，共 4 点。 |
+| B8 | 长上下文补测，须用 `--only B8` 显式指定，共 9 点：0.6B 的 1 × 16384、1 × 65536、16 × 4096；8B 的 4 × 16384、16 × 4096；14B 的 1 × 16384；32B TP2 的 1 × 16384、1 × 65536、4 × 16384。每点整批 Prefill 不超过 65536 token。用于检验 Decode 的 KV 读取带宽。 |
 
 A1、A2 所需的 nccl-tests、nvbandwidth 和 mamf-finder 可用 `tools/build_a1_a2.sh` 准备：它只读复用 setup_h20.py 虚拟环境里的 CUDA 13 编译器与 NCCL，另建小虚拟环境安装 cmake 和 nvml.h，三个工具均固定到具体提交，结束时打印 run 命令。H20 的实测数据与校准结果见 `data/h20/README.md`。
 
