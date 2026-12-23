@@ -18,10 +18,10 @@ import sys
 import tempfile
 import urllib.request
 
-BENCH_SHA = "9979b6d34656d92791a447f59efb3322b91d0421806d79dc15b8300931da11a1"
-PREVIOUS_BENCH_SHA = "d61a1ab2ec731bc64547d9bd0ac1cba848ba043dde98bb355865c1fab1ea1007"
+BENCH_SHA = "ae3f91f94b44a7234358378915a559dcdf135ec91f0ea46c384dda91584ebf20"
+PREVIOUS_BENCH_SHA = "9979b6d34656d92791a447f59efb3322b91d0421806d79dc15b8300931da11a1"
 BENCH_URL = ("https://raw.githubusercontent.com/orangeWange/h20-b300-bench/"
-             "bfdfa9b4e44a956945d9f70c02850b2282878132/bench.py")
+             "f7d91824c670eebb2857fb48888f4ae91d6b4f01/bench.py")
 PIP = "pip==25.3 --hash=sha256:9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd\n"
 MARKER = "h20-private-venv-1\n"
 SYSTEM_INCLUDE = Path("/usr/include/python3.11")
@@ -421,8 +421,8 @@ if not flags.intersection({"--tp-size", "--tp", "--tensor-parallel-size"}):
 if missing:
     sys.exit("SGLang 接口缺失 " + ", ".join(sorted(missing)))
 print("环境验证通过。尚未启动压测。")
-for s in b["SIZES"]:
-    print("Qwen3-" + s, b["find_model"](Path("models"), s) or "尚未就绪")
+for s, spec in b["MODELS"].items():
+    print(spec[0], b["find_model"](Path("models"), s) or "尚未就绪")
 import shutil
 for t in b["TOOLS"]:
     print(t, (os.getenv("MAMF_PATH") if t == "mamf-finder.py" else None) or shutil.which(t) or "未发现，单独准备")
