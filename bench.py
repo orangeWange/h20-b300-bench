@@ -25,8 +25,19 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
-# Qwen3 dense: hidden size, number of transformer blocks
-SIZES = {"0.6B": (1024, 28), "8B": (4096, 36), "14B": (5120, 40), "32B": (5120, 64)}
+# Qwen 仓库名、hidden size、层数、model_type、权重格式。CORE 为 B1–B8 用的 BF16 Dense 模型。
+MODELS = {"0.6B": ("Qwen3-0.6B", 1024, 28, "qwen3", "bf16"),
+          "8B": ("Qwen3-8B", 4096, 36, "qwen3", "bf16"),
+          "14B": ("Qwen3-14B", 5120, 40, "qwen3", "bf16"),
+          "32B": ("Qwen3-32B", 5120, 64, "qwen3", "bf16"),
+          "30B-A3B": ("Qwen3-30B-A3B", 2048, 48, "qwen3_moe", "bf16"),
+          "8B-FP8": ("Qwen3-8B-FP8", 4096, 36, "qwen3", "fp8"),
+          "32B-FP8": ("Qwen3-32B-FP8", 5120, 64, "qwen3", "fp8")}
+CORE = ["0.6B", "8B", "14B", "32B"]
+# 默认不跑、须用 --only 显式指定的分组
+OPTIONAL = ("B8", "B9", "B10")
+# 各权重格式允许的 safetensors 张量类型；FP8 检查点的权重为 E4M3，块 scale 与 norm 等为 BF16/F32
+DTYPES = {"bf16": {"BF16"}, "fp8": {"F8_E4M3", "BF16", "F32"}}
 BENCH = [sys.executable, "-m", "sglang.benchmark.model_batch"]
 TOOLS = ["all_reduce_perf", "nvbandwidth", "mamf-finder.py"]
 OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
@@ -60,9 +71,17 @@ class Point:
 LONG_CONTEXT = [("0.6B", 1, 1, 16384), ("0.6B", 1, 1, 65536), ("0.6B", 1, 16, 4096),
                 ("8B", 1, 4, 16384), ("8B", 1, 16, 4096), ("14B", 1, 1, 16384),
                 ("32B", 2, 1, 16384), ("32B", 2, 1, 65536), ("32B", 2, 4, 16384)]
+# B9: MoE（Qwen3-30B-A3B，128 专家选 8）。只用 TP1：此时没有专家切分，SGLang 与仿真器的专家放置一致。
+# 小 batch Decode 每步只读部分专家的权重，batch 1–256 的扫描用来检验这一点；另测几档 Prefill 长度。
+MOE = ([(b, 1024) for b in (1, 2, 4, 8, 16, 32, 64)] + [(b, 256) for b in (128, 256)]
+       + [(1, n) for n in (128, 512, 2048, 8192, 16384)])
+# B10: FP8 块量化检查点（128×128 权重块、动态激活量化），8B 对照 B1/B2，32B 对照 B6。
+FP8 = ([("8B-FP8", 1, b, 1024) for b in (1, 8, 32, 64)] + [("8B-FP8", 1, b, 256) for b in (128, 256)]
+       + [("8B-FP8", 1, 1, n) for n in (128, 512, 2048, 8192, 16384)]
+       + [("32B-FP8", t, b, 1024) for t in (1, 2) for b in (1, 32)])
 
 
-def plan(extra=False, long_context=False):
+def plan(extra=False, optional=()):
     points = [Point("B1", "8B", 1, b) for b in [1, 8, 32, 64]]
     # model_batch prefills the whole batch in one forward. Large batches mainly serve decode,
     # so input 256 keeps prefill within b64 x 1024 and b256 reads as much KV as b64 x 1024.
@@ -77,9 +96,18 @@ def plan(extra=False, long_context=False):
     if extra:
         points += [Point("B1", "8B", 1, 16)]
         points += [Point("B6", "32B", t, 128) for t in (1, 2, 4, 8)]
-    if long_context:
+    if "B8" in optional:
         points += [Point("B8", s, t, b, n) for s, t, b, n in LONG_CONTEXT]
+    if "B9" in optional:
+        points += [Point("B9", "30B-A3B", 1, b, n) for b, n in MOE]
+    if "B10" in optional:
+        points += [Point("B10", s, t, b, n) for s, t, b, n in FP8]
     return points
+
+
+def selected(args):
+    """本次 --only 选中的模型测点"""
+    return [p for p in plan(args.extra, set(args.only) & set(OPTIONAL)) if p.section in args.only]
 
 
 def save(path, obj):
@@ -152,10 +180,15 @@ def inspect_cards():
 
 
 def valid_model(path, size):
+    _, hidden, layers, model_type, weights = MODELS[size]
     try:
         cfg = read(path / "config.json")
-        if (cfg.get("model_type") != "qwen3" or cfg.get("quantization_config") or
-                (cfg.get("hidden_size"), cfg.get("num_hidden_layers")) != SIZES[size]):
+        quant = cfg.get("quantization_config")
+        if (cfg.get("model_type") != model_type or
+                (cfg.get("hidden_size"), cfg.get("num_hidden_layers")) != (hidden, layers)):
+            return False
+        if (bool(quant) != (weights == "fp8") or quant and (
+                quant.get("quant_method") != "fp8" or quant.get("weight_block_size") != [128, 128])):
             return False
         if not (path / "tokenizer.json").is_file():
             return False
@@ -163,6 +196,7 @@ def valid_model(path, size):
         names = set(read(index)["weight_map"].values()) if index.exists() else {"model.safetensors"}
         if not names or names != {p.name for p in path.glob("*.safetensors")}:
             return False
+        seen = set()
         for name in names:
             if not re.fullmatch(r"model(?:-\d+-of-\d+)?\.safetensors", name):
                 return False
@@ -173,17 +207,18 @@ def valid_model(path, size):
                     return False
                 header = json.loads(f.read(n))
             header.pop("__metadata__", None)
-            if not header or any(t["dtype"] != "BF16" for t in header.values()):
+            seen |= {t["dtype"] for t in header.values()}
+            if not header or not seen <= DTYPES[weights]:
                 return False
             if 8 + n + max(t["data_offsets"][1] for t in header.values()) != file.stat().st_size:
                 return False
-        return True
+        return weights != "fp8" or "F8_E4M3" in seen
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         return False
 
 
 def find_model(root, size):
-    name = f"Qwen3-{size}"
+    name = MODELS[size][0]
     hf = Path(os.getenv("HF_HOME", Path.home() / ".cache/huggingface"))
     hub = Path(os.getenv("HF_HUB_CACHE", os.getenv("HUGGINGFACE_HUB_CACHE", hf / "hub")))
     repo = hub / ("models--Qwen--" + name)
@@ -297,7 +332,7 @@ def download(root, sizes):
     if os.geteuid() == 0 and (root.is_symlink() or root.stat().st_uid != 0 or root.stat().st_mode & 0o022):
         raise ValueError("root 下载请用 --models 指定 root 拥有、其他用户不可写的非链接目录")
     for size in missing:
-        name = f"Qwen3-{size}"
+        name = MODELS[size][0]
         target = root / name
         if target.exists() or target.is_symlink():
             raise RuntimeError(f"{target} 已存在但校验未通过，换一个 --models 目录以免覆盖")
@@ -341,7 +376,7 @@ def download(root, sizes):
                     path.replace(dest / (f.rfilename + ".invalid"))
                 raise RuntimeError("模型文件校验失败 " + f.rfilename)
         if not valid_model(dest, size):
-            raise RuntimeError("下载内容不符合 Qwen3 BF16 格式")
+            raise RuntimeError(f"下载内容不符合 {name} 的格式")
         (dest / ".revision").write_text(info.sha)
         dest.rename(target)
         print(f"{name} 已校验并保存到 {target}", flush=True)
@@ -404,7 +439,7 @@ print(torch.version.cuda, True, True)
     return proc.stdout.strip().splitlines()[-1]
 
 
-def probe(root):
+def probe(root, sizes=CORE):
     info = versions()
     print(json.dumps(info, ensure_ascii=False))
     try:
@@ -418,9 +453,9 @@ def probe(root):
     info["cards"] = [{k: v for k, v in c.items() if k != "uid"} for c in cards]
     ids = [c["uid"] for c in cards if c["ready"]][:8]
     print(f"空闲 H20 共选中 {len(ids)} 张，完整计划需要 8 张")
-    paths = {s: find_model(root, s) for s in SIZES}
+    paths = {s: find_model(root, s) for s in sizes}
     for s, p in paths.items():
-        print("Qwen3-" + s, p or "缺失或格式不符")
+        print(MODELS[s][0], p or "缺失或格式不符")
     if not all(paths.values()):
         print("已有模型请指定 --models，允许联网时可单独运行 python3 bench.py download")
         if os.geteuid() == 0:
@@ -620,10 +655,11 @@ def summarize(out, state, points):
 
 
 def run(args, out):
-    info, ids, paths, tools, flags = probe(args.models)
+    points = {p.name: p for p in selected(args)}
+    sizes = sorted({p.size for p in points.values()}, key=list(MODELS).index)
+    info, ids, paths, tools, flags = probe(args.models, sizes)
     if not ids:
         raise RuntimeError("未找到空闲 H20，未执行任何压测")
-    points = {p.name: p for p in plan(args.extra, "B8" in args.only) if p.section in args.only}
     jobs = {key: (n, cmd) for key, n, cmd in hardware(tools) if key[:2] in args.only}
     state = read(out / "state.json") if (out / "state.json").exists() else {}
     # Do not mix devices, model revisions, tool paths or software on resume.
@@ -679,8 +715,8 @@ def run(args, out):
                     item["reason"] = (item.get("reason", "") + " 日志显示仍捕获了 Graph，请核对").strip()
             else:
                 cmd = jobs[name][1]
-                selected = ids if name == "A2_nvbandwidth" else ids[:n]
-                rc, log = execute(cmd, folder, selected, args.timeout)
+                cards = ids if name == "A2_nvbandwidth" else ids[:n]
+                rc, log = execute(cmd, folder, cards, args.timeout)
                 if rc or not log.strip():
                     raise RuntimeError(f"微基准退出码 {rc} 或无输出")
                 if name.startswith("A1") and not re.search(r"^\s*1073741824\s+\d+\s+bfloat16\b", log, re.M):
@@ -736,8 +772,10 @@ def analyze(args, out):
     print("分析目录", samples)
     can_disable = "--no-cuda-graph" in capture(tool + ["from-model-batch", "--help"])
     curves = "curves" in capture(tool + ["--help"])
-    mapping = {}
-    points = plan(args.extra, any(name.startswith("B8_") for name in state))
+    mapping, converted_special = {}, []
+    points = plan(args.extra, {name.split("_")[0] for name in state} & set(OPTIONAL))
+    # MoE / FP8 需要新版仿真器内核（量化与按被选中专家计权重），旧的 curves 公式不适用
+    special = {p.key for p in points if p.section in ("B9", "B10")}
     if set(state) - {p.name for p in points} - {k for k, _, _ in hardware(dict.fromkeys(TOOLS))}:
         raise ValueError("实测包含额外测点，请给 analyze 加 --extra 或检查计划")
     for key, group in dict((p.key, p.group) for p in points).items():
@@ -762,21 +800,29 @@ def analyze(args, out):
             raise RuntimeError("未生成样本文件")
         if sum(bool(x.strip()) for x in converted.read_text().splitlines()) != 2 * len(actual):
             raise ValueError(f"样本数异常 {key}，应每点各有一次 Prefill 和 Decode")
+        if key in special:
+            converted_special.append(converted)
+            continue
         mapping.setdefault(group, []).append(str(converted))
+    if converted_special:
+        print("B9 / B10 的样本已转换，用新版仿真器内核分析（不进入 curves）：",
+              *map(str, converted_special), sep="\n  ")
     if not mapping:
+        if converted_special:
+            return 0
         raise RuntimeError("没有可转换的样本，请检查实测结果和转换器")
     if not curves or not can_disable:
         print("校准工具缺少 curves 或 Graph 区分能力，未进行联合复检。请更换兼容版本")
         return 2
     if any(state.get(p.name, {}).get("status") not in ("完成", "降级") or
-           not (out / (p.key + ".jsonl")).exists() for p in points):
+           not (out / (p.key + ".jsonl")).exists() for p in points if p.key not in special):
         print("测点未齐，保留转换结果，未进行联合复检")
         return 2
     if not args.configs:
         print("需要 --configs 指定导出的仿真器配置")
         return 2
     if not args.decode_max or not args.prefill_max:
-        decode_max, prefill_max = logged_graph_limits(state, points)
+        decode_max, prefill_max = logged_graph_limits(state, [p for p in points if p.key not in special])
         args.decode_max = args.decode_max or decode_max
         args.prefill_max = args.prefill_max or prefill_max
         print(f"Graph 上限取自日志：Decode batch {args.decode_max}，Prefill token {args.prefill_max}")
@@ -813,11 +859,12 @@ def main():
     parser.add_argument("--allow-root", action="store_true",
                         help="仅在已获准的受控环境中，允许当前 root 用户执行本次操作，不会提权")
     parser.add_argument("--models", type=Path, default=Path(os.getenv("H20_MODELS", "models")), help="模型父目录")
-    parser.add_argument("--sizes", choices=SIZES, nargs="+", default=list(SIZES), help="只下载这些型号")
+    parser.add_argument("--sizes", choices=MODELS, nargs="+", default=CORE,
+                        help="只下载这些型号；默认 B1–B8 用的四款，B9 另需 30B-A3B，B10 另需 8B-FP8、32B-FP8")
     parser.add_argument("--out", type=Path, default=Path("results"), help="本地结果目录，可续跑")
     sections = ["A1", "A2"] + [f"B{i}" for i in range(1, 8)]
-    parser.add_argument("--only", nargs="+", choices=sections + ["B8"], default=sections,
-                        help="实测分组；B8 长上下文补测须显式指定")
+    parser.add_argument("--only", nargs="+", choices=sections + list(OPTIONAL), default=sections,
+                        help="实测分组；B8 长上下文、B9 MoE、B10 FP8 须显式指定")
     parser.add_argument("--extra", action="store_true", help="增加 B1 batch 16 和 B6 batch 128")
     parser.add_argument("--timeout", type=positive, default=1800, help="每项超时秒数")
     parser.add_argument("--fit-script", type=Path, help="外部校准脚本")
@@ -829,12 +876,13 @@ def main():
         for key, n, _ in hardware(dict.fromkeys(TOOLS)):
             if key[:2] in args.only:
                 print(key, f"至少 {n} 卡")
-        selected = [p for p in plan(args.extra, "B8" in args.only) if p.section in args.only]
-        print(*(p.name for p in selected), sep="\n")
-        print(f"模型测点共 {len(selected)} 个")
+        points = selected(args)
+        print(*(p.name for p in points), sep="\n")
+        print(f"模型测点共 {len(points)} 个")
         return 0
     if args.action == "check":
-        _, ids, paths, tools, flags = probe(args.models)
+        sizes = sorted({p.size for p in selected(args)}, key=list(MODELS).index)
+        _, ids, paths, tools, flags = probe(args.models, sizes)
         ok = len(ids) == 8 and all(paths.values()) and all(tools.values()) and set(DISABLE) <= flags
         print("基础条件齐全" if ok else "部分条件缺失，run 只执行满足条件的项目")
         return 0 if ok else 2

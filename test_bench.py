@@ -10,15 +10,21 @@ from types import SimpleNamespace
 import bench as b
 
 
-def fake_model(root, size):
-    path = root / ("Qwen3-" + size)
+def fake_model(root, size, dtypes=None):
+    name, hidden, layers, model_type, weights = b.MODELS[size]
+    path = root / name
     path.mkdir()
-    hidden, layers = b.SIZES[size]
-    b.save(path / "config.json", dict(model_type="qwen3", hidden_size=hidden,
-                                    num_hidden_layers=layers, max_position_embeddings=40960))
+    cfg = dict(model_type=model_type, hidden_size=hidden, num_hidden_layers=layers,
+               max_position_embeddings=40960)
+    if weights == "fp8":
+        cfg["quantization_config"] = dict(quant_method="fp8", fmt="e4m3", activation_scheme="dynamic",
+                                          weight_block_size=[128, 128])
+    b.save(path / "config.json", cfg)
     b.save(path / "tokenizer.json", {})
-    meta = json.dumps({"x": dict(dtype="BF16", data_offsets=[0, 2])}).encode()
-    (path / "model.safetensors").write_bytes(len(meta).to_bytes(8, "little") + meta + b"ab")
+    dtypes = dtypes or (["F8_E4M3", "BF16"] if weights == "fp8" else ["BF16"])
+    meta = json.dumps({f"x{i}": dict(dtype=d, data_offsets=[2 * i, 2 * i + 2])
+                       for i, d in enumerate(dtypes)}).encode()
+    (path / "model.safetensors").write_bytes(len(meta).to_bytes(8, "little") + meta + b"ab" * len(dtypes))
     return path
 
 
@@ -58,7 +64,7 @@ class Tests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.out = Path(temp.name)
-        self.models = {s: fake_model(self.out, s) for s in b.SIZES}
+        self.models = {s: fake_model(self.out, s) for s in b.MODELS}
         self.flags = {"--tp-size", "--json-model-override-args", *b.DISABLE}
         self.args = SimpleNamespace(extra=False, models=self.out, timeout=10,
                                     only={p.section for p in b.plan()} | {"A1", "A2"})
@@ -101,9 +107,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(points), 32)
         self.assertEqual(len({p.name for p in points}), 32)
         self.assertEqual(len(b.plan(True)), 37)
-        long = [p for p in b.plan(long_context=True) if p.section == "B8"]
+        long = [p for p in b.plan(optional={"B8"}) if p.section == "B8"]
         self.assertEqual(len(long), 9)
-        self.assertEqual(len({p.name for p in b.plan(True, True)}), 46)
+        self.assertEqual(len({p.name for p in b.plan(True, {"B8"})}), 46)
+        self.assertEqual(len({p.name for p in b.plan(True, b.OPTIONAL)}), 75)
+        moe = [p for p in b.plan(optional={"B9"}) if p.section == "B9"]
+        fp8 = [p for p in b.plan(optional={"B10"}) if p.section == "B10"]
+        self.assertEqual((len(moe), len(fp8)), (14, 15))
+        self.assertEqual({p.group for p in moe}, {"H20_30B-A3B_tp1"})
+        self.assertEqual({p.group for p in fp8}, {"H20_8B-FP8_tp1", "H20_32B-FP8_tp1", "H20_32B-FP8_tp2"})
+        self.assertEqual(sorted(p.bs for p in moe if p.length in (256, 1024)), [1, 2, 4, 8, 16, 32, 64, 128, 256])
+        self.assertTrue(all(p.bs * p.length <= 65536 for p in moe + fp8))
         self.assertTrue(all(p.bs * p.length <= 65536 for p in long))
         self.assertEqual({p.group for p in long},
                          {"H20_0.6B_tp1", "H20_8B_tp1", "H20_14B_tp1", "H20_32B_tp2"})
@@ -167,12 +181,22 @@ class Tests(unittest.TestCase):
         path = self.models["8B"]
         self.assertTrue(b.valid_model(path, "8B"))
         self.assertFalse(b.valid_model(path, "14B"))
+        self.assertFalse(b.valid_model(path, "8B-FP8"))
+        self.assertTrue(b.valid_model(self.models["8B-FP8"], "8B-FP8"))
+        self.assertFalse(b.valid_model(self.models["8B-FP8"], "8B"))
+        self.assertTrue(b.valid_model(self.models["30B-A3B"], "30B-A3B"))
+        self.assertFalse(b.valid_model(self.models["30B-A3B"], "32B"))
+        for size, dtypes in [("8B-FP8", ["BF16"]), ("8B-FP8", ["F8_E4M3", "I8"]), ("30B-A3B", ["F8_E4M3"])]:
+            with self.subTest(size=size, dtypes=dtypes):
+                root = self.out / "variants" / "-".join(dtypes)
+                root.mkdir(parents=True, exist_ok=True)
+                self.assertFalse(b.valid_model(fake_model(root, size, dtypes), size))
         w = path / "model.safetensors"
         w.write_bytes(w.read_bytes()[:-1])
         self.assertFalse(b.valid_model(path, "8B"))
 
     def test_existing_weights_skip_download(self):
-        b.download(self.out, list(b.SIZES))
+        b.download(self.out, list(b.MODELS))
 
     def test_download_allowlist_and_hash(self):
         source = self.models["8B"]
@@ -196,6 +220,26 @@ class Tests(unittest.TestCase):
             files[2].lfs.sha256 = "0" * 64
             with self.assertRaises(RuntimeError):
                 b.download(self.out / "second", ["8B"])
+
+    def test_download_fp8_and_moe_repos(self):
+        for size in ("8B-FP8", "30B-A3B"):
+            source = self.models[size]
+            names = ["tokenizer.json", "config.json", "model.safetensors"]
+            files = [SimpleNamespace(rfilename=x, size=(source / x).stat().st_size,
+                                     lfs=SimpleNamespace(sha256=b.sha256(source / x))) for x in names]
+            api = SimpleNamespace(model_info=lambda repo, **kw: SimpleNamespace(sha="c"*40, siblings=files))
+            repos = []
+            def fetch(repo, name, **kw):
+                repos.append(repo)
+                return b.shutil.copy(source / name, kw["local_dir"])
+            pkg = SimpleNamespace(HfApi=lambda **kw: api, hf_hub_download=fetch)
+            dest = self.out / ("dl-" + size)
+            with self.subTest(size=size), patch.dict(b.sys.modules, huggingface_hub=pkg), \
+                    patch.object(b, "find_model", return_value=None), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(b.shutil, "disk_usage", return_value=SimpleNamespace(free=9 << 30)):
+                b.download(dest, [size])
+                self.assertEqual(set(repos), {"Qwen/" + b.MODELS[size][0]})
+                self.assertTrue(b.valid_model(dest / b.MODELS[size][0], size))
 
     def test_download_without_hub_package(self):
         source = self.models["8B"]
@@ -365,6 +409,48 @@ class Tests(unittest.TestCase):
             self.args.only = {"B6"}
             self.assertEqual(b.run(self.args, self.out), 2)
             self.assertEqual(runner.call_count, 8)
+
+    def test_moe_and_fp8_points_load_only_their_models(self):
+        self.args.only = {"B9", "B10"}
+        seen = []
+        def probe(root, sizes):
+            seen.append(sizes)
+            return self.env
+        with patch.object(b, "probe", side_effect=probe), \
+                patch.object(b, "execute", side_effect=fake_execute) as runner, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(b.run(self.args, self.out), 0)
+        self.assertEqual(seen, [["30B-A3B", "8B-FP8", "32B-FP8"]])
+        self.assertEqual(runner.call_count, 29)
+        models = {Path(c.args[0][c.args[0].index("--model-path") + 1]).name for c in runner.call_args_list}
+        self.assertEqual(models, {"Qwen3-30B-A3B", "Qwen3-8B-FP8", "Qwen3-32B-FP8"})
+        self.assertEqual(sorted(x.name for x in self.out.glob("*.jsonl")),
+                         ["H20_30B-A3B_tp1_on.jsonl", "H20_32B-FP8_tp1_on.jsonl",
+                          "H20_32B-FP8_tp2_on.jsonl", "H20_8B-FP8_tp1_on.jsonl"])
+        # analyze 只转换样本，不调用 curves
+        self.args.fit_script = self.out / "convert.py"
+        self.args.fit_script.write_text("""
+from pathlib import Path
+import sys
+a = sys.argv
+if '--help' in a:
+    print('curves --no-cuda-graph')
+else:
+    assert a[1] == 'from-model-batch', a
+    Path(a[a.index('-o')+1]).write_text('{}\\n' * 2 * len(Path(a[2]).read_text().splitlines()))
+""")
+        self.args.configs, self.args.decode_max, self.args.prefill_max = None, None, None
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(b.analyze(self.args, self.out), 0)
+        self.assertIn("H20_30B-A3B_tp1_on.jsonl", output.getvalue())
+
+    def test_check_looks_only_for_selected_models(self):
+        with patch.object(b, "probe", return_value=self.env) as probe, contextlib.redirect_stdout(io.StringIO()):
+            self.invoke(1000, "check", "--models", str(self.out), "--only", "B10")
+            self.assertEqual(probe.call_args.args[1], ["8B-FP8", "32B-FP8"])
+            self.invoke(1000, "check", "--models", str(self.out))
+            self.assertEqual(probe.call_args.args[1], b.CORE)
 
     def test_analysis(self):
         self.args.fit_script = self.out / "convert.py"

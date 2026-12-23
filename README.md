@@ -72,7 +72,7 @@ python3 bench.py check
 python3 bench.py download
 ~~~
 
-只补一款可用 `python3 bench.py download --sizes 8B`。下载源限定为 huggingface.co 上 Qwen 组织的 Qwen3-0.6B、8B、14B 和 32B。按查询到的提交下载配置、分词器和 safetensors，禁用隐式令牌，核对权重 SHA-256。标准库模式只接受 Hugging Face 官方域名及其 hf.co 分发域名的 HTTPS 跳转。中断后重试同一命令，若同一版本的权重支持分段请求，就从暂存文件继续下载。若设置了 HF_HUB_OFFLINE 或 TRANSFORMERS_OFFLINE，脚本会遵守离线设置。网络策略不允许时，可让管理员准备模型目录，跳过此步。
+只补一款可用 `python3 bench.py download --sizes 8B`。下载源限定为 huggingface.co 上 Qwen 组织的 Qwen3-0.6B、8B、14B 和 32B（默认），以及 B9、B10 用的 Qwen3-30B-A3B、Qwen3-8B-FP8 和 Qwen3-32B-FP8（须用 --sizes 显式指定）。按查询到的提交下载配置、分词器和 safetensors，禁用隐式令牌，核对权重 SHA-256。标准库模式只接受 Hugging Face 官方域名及其 hf.co 分发域名的 HTTPS 跳转。中断后重试同一命令，若同一版本的权重支持分段请求，就从暂存文件继续下载。若设置了 HF_HUB_OFFLINE 或 TRANSFORMERS_OFFLINE，脚本会遵守离线设置。网络策略不允许时，可让管理员准备模型目录，跳过此步。
 
 **3. 跑测试。** 先确认有权使用当前可见的卡。完整计划需要 8 张空闲 H20。只分到少量卡也可执行，超过可用卡数的项目会跳过。
 
@@ -112,6 +112,9 @@ python3 bench.py run --only B7 --out results-b7
 python3 bench.py run --only A1 A2 --out results-hw
 # 长上下文补测（KV 读取带宽）
 python3 bench.py run --only B8 --out results-b8
+# MoE 与 FP8 补测：先下载三款模型（约 61 + 10 + 35 GB），再跑
+python3 bench.py download --sizes 30B-A3B 8B-FP8 32B-FP8
+python3 bench.py run --only B9 B10 --out results-b9-b10
 # 全量加测 B1 batch 16 和 B6 各 TP 的 batch 128
 python3 bench.py run --extra --out results-extra
 # 测试脚本自身，不需要 GPU 和模型
@@ -129,10 +132,12 @@ python3 -B -m unittest -v
 | B6 | 32B TP1、2、4、8 各跑 batch 1 和 32。仅当 TP1 的 batch 32 明确遇到显存或 KV 限制时重试 16，报告标注实际值。 |
 | B7 | 0.6B、14B TP1 各跑 batch 1 和 32，共 4 点。 |
 | B8 | 长上下文补测，须用 `--only B8` 显式指定，共 9 点：0.6B 的 1 × 16384、1 × 65536、16 × 4096；8B 的 4 × 16384、16 × 4096；14B 的 1 × 16384；32B TP2 的 1 × 16384、1 × 65536、4 × 16384。每点整批 Prefill 不超过 65536 token。用于检验 Decode 的 KV 读取带宽。 |
+| B9 | MoE 补测，须显式指定，共 14 点，Qwen3-30B-A3B（128 专家选 8）TP1：batch 1、2、4、8、16、32、64 输入 1024，batch 128、256 输入 256；batch 1 输入 128、512、2048、8192、16384。只用 TP1，避免 SGLang 的 TP 专家切分与仿真器的 EP 放置不一致。用于检验小 batch Decode 只读被选中专家权重。 |
+| B10 | FP8 补测，须显式指定，共 15 点，官方 128×128 块量化检查点：8B-FP8 TP1 与 B1、B2 同样的 batch 和输入长度（另加 1 × 16384）；32B-FP8 TP1、TP2 各跑 batch 1 和 32。用于定 FP8 有效算力，并与 BF16 结果对照。 |
 
 A1、A2 所需的 nccl-tests、nvbandwidth 和 mamf-finder 可用 `tools/build_a1_a2.sh` 准备：它只读复用 setup_h20.py 虚拟环境里的 CUDA 13 编译器与 NCCL，另建小虚拟环境安装 cmake 和 nvml.h，三个工具均固定到具体提交，结束时打印 run 命令。H20 的实测数据与校准结果见 `data/h20/README.md`。
 
-B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16 和 safetensors，KV 使用 auto 跟随权重精度。Graph 开表示按框架默认策略请求。脚本从启动日志解析实际捕获的 Decode 最大 batch、Prefill 最大 token 数和 KV 池容量 max_total_num_tokens，写入 state.json 和报告。显存类失败分为 KV 池不足（model_batch 跳过）、KV 池分配失败和 CUDA OOM 三种。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
+B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16（激活精度）和 safetensors，KV 使用 auto 跟随模型的基础精度。FP8 检查点的量化方式由模型配置决定，不另加参数。Graph 开表示按框架默认策略请求。脚本从启动日志解析实际捕获的 Decode 最大 batch、Prefill 最大 token 数和 KV 池容量 max_total_num_tokens，写入 state.json 和报告。显存类失败分为 KV 池不足（model_batch 跳过）、KV 池分配失败和 CUDA OOM 三种。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
 
 可用 --models 指定模型父目录，也检查常见本地目录和 Hugging Face 缓存。校验模型结构、分片、权重类型与文件长度。只使用可信模型和依赖。请向管理员申请缺失环境，脚本不安装软件、不提权、不自动上传。可参考 [SGLang](https://github.com/sgl-project/sglang)、[NCCL Tests](https://github.com/NVIDIA/nccl-tests)、[nvbandwidth](https://github.com/NVIDIA/nvbandwidth) 和 [mamf-finder](https://github.com/stas00/ml-engineering/tree/master/compute/accelerator/benchmarks)。
 
