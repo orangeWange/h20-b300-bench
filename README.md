@@ -133,7 +133,7 @@ python3 -B -m unittest -v
 | B7 | 0.6B、14B TP1 各跑 batch 1 和 32，共 4 点。 |
 | B8 | 长上下文补测，须用 `--only B8` 显式指定，共 9 点：0.6B 的 1 × 16384、1 × 65536、16 × 4096；8B 的 4 × 16384、16 × 4096；14B 的 1 × 16384；32B TP2 的 1 × 16384、1 × 65536、4 × 16384。每点整批 Prefill 不超过 65536 token。用于检验 Decode 的 KV 读取带宽。 |
 | B9 | MoE 补测，须显式指定，共 14 点，Qwen3-30B-A3B（128 专家选 8）TP1：batch 1、2、4、8、16、32、64 输入 1024，batch 128、256 输入 256；batch 1 输入 128、512、2048、8192、16384。只用 TP1，避免 SGLang 的 TP 专家切分与仿真器的 EP 放置不一致。用于检验小 batch Decode 只读被选中专家权重。 |
-| B10 | FP8 补测，须显式指定，共 15 点，官方 128×128 块量化检查点：8B-FP8 TP1 与 B1、B2 同样的 batch 和输入长度（另加 1 × 16384）；32B-FP8 TP1、TP2 各跑 batch 1 和 32。用于定 FP8 有效算力，并与 BF16 结果对照。 |
+| B10 | FP8 补测，须显式指定，共 15 点，官方 128×128 块量化检查点：8B-FP8 TP1 与 B1、B2 同样的 batch 和输入长度（另加 1 × 16384）；32B-FP8 TP1、TP2 各跑 batch 1 和 32。用于定 FP8 有效算力，并与 BF16 结果对照。FlashInfer 首次运行时现场编译 FP8 块量化 GEMM，需要 nvidia-curand 的头文件。2026-12 之前装的环境缺这个包，B10 会报 `curand_kernel.h: No such file or directory`，换新版 setup_h20.py 后重跑 install 即可补齐，权重和其他包不动。 |
 
 A1、A2 所需的 nccl-tests、nvbandwidth 和 mamf-finder 可用 `tools/build_a1_a2.sh` 准备：它只读复用 setup_h20.py 虚拟环境里的 CUDA 13 编译器与 NCCL，另建小虚拟环境安装 cmake 和 nvml.h，三个工具均固定到具体提交，结束时打印 run 命令。H20 的实测数据与校准结果见 `data/h20/README.md`。
 

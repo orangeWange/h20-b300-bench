@@ -352,14 +352,15 @@ def configure_cuda(root, env):
         nvcc = home / "bin/nvcc"
         if not (home.is_absolute() and nvcc.is_file() and os.access(nvcc, os.X_OK)
                 and (home / "include/cuda.h").is_file()
-                and (home / "include/cuda_runtime.h").is_file()):
+                and (home / "include/cuda_runtime.h").is_file()
+                and (home / "include/curand_kernel.h").is_file()):
             continue
         env["CUDA_HOME"] = env["CUDA_PATH"] = str(home)
         env["PATH"] = str(home / "bin") + os.pathsep + env.get("PATH", os.defpath)
         print("CUDA 工具链", home, flush=True)
         return
-    raise RuntimeError("未找到包含可执行 bin/nvcc、include/cuda.h 和 cuda_runtime.h 的 CUDA 工具链。"
-                       "请检查虚拟环境的 nvidia-cuda-nvcc、nvidia-cuda-runtime 或指定可信的 CUDA_HOME。")
+    raise RuntimeError("未找到包含可执行 bin/nvcc、include/cuda.h、cuda_runtime.h 和 curand_kernel.h 的 CUDA 工具链。"
+                       "请重跑 install 补齐 nvidia-curand，或指定可信的 CUDA_HOME。")
 
 
 def install(root, env):
@@ -580,6 +581,7 @@ nvidia-cudnn-cu13==9.26.0.51 --hash=sha256:9c976d539786698c71d6bcdbe2053b7485fae
 nvidia-cudnn-frontend==1.35.1 --hash=sha256:fde19f36d52b93a2a99f01b7d6f3226a7bb1b36a82f27e7e044d261683a263a2
 nvidia-cufft==12.2.0.57 --hash=sha256:34da27fadf3979b0b042c43823f0530be8408b86df31ee0108e1ca0b621d4ef6
 nvidia-cufile==1.17.1.22 --hash=sha256:87feaf8c3ad20d3d03a01933181801ff6892bace5c8f0b1e4b48f319d3e62d36
+nvidia-curand==10.4.2.66 --hash=sha256:9bb3796a2f6223454b2e326e3d7572c1500cfa4d629de827676b4eeecd30ab0c
 nvidia-cusolver==12.2.0.11 --hash=sha256:fab5778f6769947389a1a6abc07e635576825a08c0ffc68c3ae7f1392c794b42
 nvidia-cusparse==12.7.10.12 --hash=sha256:25907c75e4db1581685f06f61cc6cdecc04611765516a52373e0a18ebd69fa00
 nvidia-cusparselt-cu13==0.8.1 --hash=sha256:786ce87568c303fadb5afcc7102d454cd3040d75f6f8626f5db460d1871f4dd0

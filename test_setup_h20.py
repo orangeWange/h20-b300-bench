@@ -97,6 +97,7 @@ class SetupTests(unittest.TestCase):
         (cuda / "include").mkdir()
         (cuda / "include/cuda.h").touch()
         (cuda / "include/cuda_runtime.h").touch()
+        (cuda / "include/curand_kernel.h").touch()
         return cuda
 
     def test_cuda_wheel_discovery(self):
@@ -110,6 +111,16 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(env["CUDA_PATH"], str(cuda))
                 self.assertEqual(env["PATH"], str(cuda / "bin") + ":/usr/bin")
                 (cuda / "bin/nvcc").chmod(0o600)
+
+    def test_cuda_requires_curand_headers(self):
+        cuda = self.cuda_layout("lib")
+        (cuda / "include/curand_kernel.h").unlink()
+        is_file = Path.is_file
+        with patch.object(setup.shutil, "which", return_value=None), \
+                patch.object(setup.Path, "is_file", lambda q: str(q).startswith(str(self.disk)) and is_file(q)), \
+                self.assertRaisesRegex(RuntimeError, "curand_kernel.h"):
+            setup.configure_cuda(self.disk, {"PATH": "/nonexistent"})
+        self.assertIn("nvidia-curand==10.4.2.66 ", setup.WHEELS)
 
     def test_cuda_missing_compiler(self):
         cuda = self.cuda_layout("lib")
@@ -148,7 +159,7 @@ class SetupTests(unittest.TestCase):
 
     def test_pinned_wheels(self):
         lines = setup.WHEELS.splitlines()
-        self.assertEqual(len(lines), 206)
+        self.assertEqual(len(lines), 207)
         self.assertEqual(len({line.split("==")[0] for line in lines}), len(lines))
         for line in lines:
             self.assertRegex(line, r"^[a-z0-9-]+==[0-9a-z.]+( --hash=sha256:[0-9a-f]{64})+$")
