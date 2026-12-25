@@ -13,7 +13,7 @@ export H20_DISK=/mnt/your-data-disk
 python3 -I -B -S setup_h20.py install
 ~~~
 
-安装在数据盘的 h20-bench-用户数字ID 私有子目录，模型、临时目录、下载缓存、日志和默认结果也放在该目录中。pip 25.3 和 206 个包按版本及官方 wheel 的 SHA-256 锁定，包含 SGLang 1.0.1 和 PyTorch 2.15.0。安装包约 4.1 GB，脚本要求预留 35 GiB。网络中断可重跑，已下载的完整安装包保留。若软件源缺包或证书错误，请使用管理员批准的软件源。脚本会重设子进程 HOME，原用户目录中的 pip 配置可能不再生效。
+安装在数据盘的 h20-bench-用户数字ID 私有子目录，模型、临时目录、下载缓存、日志和默认结果也放在该目录中。pip 25.3 和 207 个包按版本及官方 wheel 的 SHA-256 锁定，包含 SGLang 1.0.1 和 PyTorch 2.15.0。安装包约 4.1 GB，脚本要求预留 35 GiB。网络中断可重跑，已下载的完整安装包保留。若软件源缺包或证书错误，请使用管理员批准的软件源。脚本会重设子进程 HOME，原用户目录中的 pip 配置可能不再生效。
 
 安装后自动检查包依赖，在一张空闲卡上检查 CUDA、BF16、Triton 驱动初始化和 model_batch 的命令行参数。首次初始化可能调用 GCC 编译驱动扩展，需要匹配的 Python 开发头文件。不会下载权重、启动基准、操作 Docker 或安装 A1、A2 的外部工具。成功后再分步运行以下命令。全量权重另需约 113 GB。
 
@@ -29,6 +29,14 @@ python3 -I -B -S setup_h20.py run --only B1 B2 B3 B4 B5 B6 B7
 ~~~
 
 部署后继续用 setup_h20.py 调用上述命令，确保使用相同虚拟环境、缓存和工作目录。实测前确认 GPU 分配，若环境已安装但所有卡忙碌，可等卡空闲再执行 check。若需补测 A 组，先单独准备获批准的微基准工具，再执行 run --only A1 A2 --out results-hw。
+
+### B10 的 FlashInfer 链接检查
+
+在独立数据盘环境中，使用 `python3 -I -B -S setup_h20.py run --only B10 --out results-b10`。两款 FP8 模型须已就绪。原来使用其他结果目录时请保留原来的 --out 和测点选择。
+
+若 FlashInfer 报 `cannot find -lcudart` 或 `cannot find -lnvrtc`，请检查 CUDA 13 的虚拟环境。部分 wheel 只提供 libcudart.so.13 和 libnvrtc.so.13。新版启动脚本在 B10 运行期间为这两个文件创建私有临时链接，并为子进程配置 LIBRARY_PATH 和 LD_LIBRARY_PATH。先用 c++ 链接、加载并查询两个库的版本，失败时在加载模型前停止。正常退出后自动清理临时链接，不修改 wheel、系统库或登录环境。使用自定义 CUDA_HOME 时只做链接测试。此检查在 B10 的 run 命令中执行，常规 check 只检查通用环境。
+
+已安装 nvidia-curand、匹配的 CUDA 13 库和同一版 bench.py 时，核验并更换 setup_h20.py 后即可按原命令续跑。无需重新安装、清空缓存或改用其他精度。
 
 ### 更新脚本和排查 Python.h 缺失
 

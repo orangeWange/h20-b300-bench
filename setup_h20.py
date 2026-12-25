@@ -5,6 +5,7 @@ install creates a private venv on the data disk and checks CUDA and SGLang.
 download and run are separate explicit operations. No Docker or system installs.
 """
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import os
@@ -363,6 +364,47 @@ def configure_cuda(root, env):
                        "请重跑 install 补齐 nvidia-curand，或指定可信的 CUDA_HOME。")
 
 
+FP8_LINK_PROBE = r"""
+extern "C" int cudaRuntimeGetVersion(int *);
+extern "C" int nvrtcVersion(int *, int *);
+int main() {
+    int runtime = 0, major = 0, minor = 0;
+    if (cudaRuntimeGetVersion(&runtime) || nvrtcVersion(&major, &minor)) return 1;
+    return runtime / 1000 == 13 && major == 13 ? 0 : 2;
+}
+"""
+
+
+@contextlib.contextmanager
+def b10_linker(root, env):
+    """Supply missing -l aliases only to this run. Never modify the CUDA wheels."""
+    home = Path(env["CUDA_HOME"]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="b10-link-", dir=root / "tmp") as tmp:
+        links = Path(tmp)
+        child = env.copy()
+        wheel_homes = [(root / "venv" / lib / "python3.11/site-packages/nvidia/cu13").resolve()
+                       for lib in ("lib", "lib64")]
+        if home in wheel_homes:
+            lib = home / "lib"
+            for name in ("libcudart.so", "libnvrtc.so"):
+                src = lib / (name + ".13")
+                if (not src.is_file() or src.resolve() != src or
+                        src.stat().st_uid not in (0, os.geteuid()) or src.stat().st_mode & 0o022):
+                    raise RuntimeError(f"B10 找不到可信的 {src}，请检查 CUDA 13 虚拟环境")
+                (links / name).symlink_to(src)
+            for var, path in (("LIBRARY_PATH", links), ("LD_LIBRARY_PATH", lib)):
+                child[var] = str(path) + (os.pathsep + env[var] if env.get(var) else "")
+        probe = links / "probe"
+        try:
+            call(["c++", "-x", "c++", "-", "-lcudart", "-lnvrtc", "-o", probe],
+                 links, child, input=FP8_LINK_PROBE, text=True, timeout=60)
+            call([probe], links, child, timeout=60)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("B10 CUDA 13 Runtime / NVRTC 链接或加载检查失败，未启动压测") from exc
+        print("B10 CUDA 13 Runtime / NVRTC 链接和加载检查通过", flush=True)
+        yield child
+
+
 def install(root, env):
     if shutil.disk_usage(root).free < 35 * 2**30:
         raise RuntimeError("环境安装请至少预留 35 GiB，四个模型另需约 113 GB")
@@ -475,7 +517,11 @@ def main():
             cmd = [py, "-I", "-B", "bench.py", args.action]
             if args.allow_root:
                 cmd.append("--allow-root")
-            call(cmd + more, root, env)
+            if args.action == "run" and ("B10" in more or "--only=B10" in more):
+                with b10_linker(root, env) as child:
+                    call(cmd + more, root, child)
+            else:
+                call(cmd + more, root, env)
 
 
 # Resolved from PyPI, CPython 3.11.6, x86_64-manylinux_2_38, wheels only.
