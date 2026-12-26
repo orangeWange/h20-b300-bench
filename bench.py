@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""H20 单机实测。默认仅检查，download 是唯一主动下载模型的入口。"""
+"""单机实测，默认 H20，--gpu 换其他型号。默认仅检查，download 是唯一主动下载模型的入口。"""
 import argparse
 import csv
 import ctypes
@@ -35,7 +35,7 @@ MODELS = {"0.6B": ("Qwen3-0.6B", 1024, 28, "qwen3", "bf16"),
           "32B-FP8": ("Qwen3-32B-FP8", 5120, 64, "qwen3", "fp8")}
 CORE = ["0.6B", "8B", "14B", "32B"]
 # 默认不跑、须用 --only 显式指定的分组
-OPTIONAL = ("B8", "B9", "B10")
+OPTIONAL = ("B8", "B9", "B10", "C5")
 # 各权重格式允许的 safetensors 张量类型；FP8 检查点的权重为 E4M3，块 scale 与 norm 等为 BF16/F32
 DTYPES = {"bf16": {"BF16"}, "fp8": {"F8_E4M3", "BF16", "F32"}}
 BENCH = [sys.executable, "-m", "sglang.benchmark.model_batch"]
@@ -43,6 +43,8 @@ TOOLS = ["all_reduce_perf", "nvbandwidth", "mamf-finder.py"]
 OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
 DISABLE = ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
+# 选卡与测点命名用的 GPU 型号，由 --gpu 设定。默认 H20，已有测点名和结果目录不变
+GPU = "H20"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,14 +54,15 @@ class Point:
     tp: int
     bs: int
     length: int = 1024
+    graph: bool = True
 
     @property
     def group(self):
-        return f"H20_{self.size}_tp{self.tp}"
+        return f"{GPU}_{self.size}_tp{self.tp}"
 
     @property
     def key(self):
-        return self.group + ("_off" if self.section == "B5" else "_on")
+        return self.group + ("_on" if self.graph else "_off")
 
     @property
     def name(self):
@@ -79,6 +82,11 @@ MOE = ([(b, 1024) for b in (1, 2, 4, 8, 16, 32, 64)] + [(b, 256) for b in (128, 
 FP8 = ([("8B-FP8", 1, b, 1024) for b in (1, 8, 32, 64)] + [("8B-FP8", 1, b, 256) for b in (128, 256)]
        + [("8B-FP8", 1, 1, n) for n in (128, 512, 2048, 8192, 16384)]
        + [("32B-FP8", t, b, 1024) for t in (1, 2) for b in (1, 32)])
+# C5：新卡最少的 5 次运行（10 个样本），给 calibrate5.py 拟合 6 个硬件参数。依次覆盖小 batch Decode
+# （带宽与 Graph 开销）、大 batch Prefill（算力）、长上下文 Decode（KV 带宽）、关 Graph（CPU 启动）和 TP2。
+# 在 H20 上只用这 5 次拟合，其余 72 个样本留出误差 4.6%。只需 8B、32B 两款模型和 2 张卡。
+CALIB5 = [("8B", 1, 1, 1024, True), ("8B", 1, 64, 1024, True), ("8B", 1, 16, 4096, True),
+          ("8B", 1, 1, 1024, False), ("32B", 2, 1, 1024, True)]
 
 
 def plan(extra=False, optional=()):
@@ -90,7 +98,7 @@ def plan(extra=False, optional=()):
     points += [Point("B3", "8B", 1, b, n)
                for b, n in [(16, 128), (8, 256), (2, 1024), (1, 2048)]]
     points += [Point("B4", "8B", 1, 1, n) for n in (16384, 65536)]
-    points += [Point("B5", s, 1, b) for s in ("0.6B", "8B") for b in (1, 32)]
+    points += [Point("B5", s, 1, b, graph=False) for s in ("0.6B", "8B") for b in (1, 32)]
     points += [Point("B6", "32B", t, b) for t in (1, 2, 4, 8) for b in (1, 32)]
     points += [Point("B7", s, 1, b) for s in ("0.6B", "14B") for b in (1, 32)]
     if extra:
@@ -102,6 +110,8 @@ def plan(extra=False, optional=()):
         points += [Point("B9", "30B-A3B", 1, b, n) for b, n in MOE]
     if "B10" in optional:
         points += [Point("B10", s, t, b, n) for s, t, b, n in FP8]
+    if "C5" in optional:
+        points += [Point("C5", s, t, b, n, g) for s, t, b, n, g in CALIB5]
     return points
 
 
@@ -172,7 +182,7 @@ def inspect_cards():
         if uid not in table:
             raise RuntimeError("CUDA 和 nvidia-smi 的设备标识不一致，检查 MIG 与容器配置")
         name, total, used, util, driver, mig = table[uid]
-        ok = bool(re.search(r"\bH20\b", name, re.I)) and mig in ("Disabled", "[N/A]", "N/A")
+        ok = bool(re.search(rf"\b{re.escape(GPU)}\b", name, re.I)) and mig in ("Disabled", "[N/A]", "N/A")
         idle = uid not in busy and used.isdigit() and int(used) < 1024 and util == "0"
         cards.append(dict(index=i, uid=uid, name=name, total=total, used=used, util=util,
                           driver=driver, mig=mig, active=uid in busy, ready=ok and idle))
@@ -449,10 +459,10 @@ def probe(root, sizes=CORE):
         cards = []
     for c in cards:
         print(f"CUDA {c['index']} {c['name']} 驱动 {c['driver']} 显存 {c['used']}/{c['total']} MiB "
-              f"利用率 {c['util']}% " + ("可用" if c["ready"] else "跳过（忙碌、MIG 或非 H20）"))
+              f"利用率 {c['util']}% " + ("可用" if c["ready"] else f"跳过（忙碌、MIG 或非 {GPU}）"))
     info["cards"] = [{k: v for k, v in c.items() if k != "uid"} for c in cards]
     ids = [c["uid"] for c in cards if c["ready"]][:8]
-    print(f"空闲 H20 共选中 {len(ids)} 张，完整计划需要 8 张")
+    print(f"空闲 {GPU} 共选中 {len(ids)} 张，最多用 8 张")
     paths = {s: find_model(root, s) for s in sizes}
     for s, p in paths.items():
         print(MODELS[s][0], p or "缺失或格式不符")
@@ -481,7 +491,7 @@ def probe(root, sizes=CORE):
         flags.clear()
         print("模型测试不可用，请在有空闲卡的 SGLang 1.0 环境核对 python3 -m sglang.benchmark.model_batch --help")
     elif not set(DISABLE) <= flags:
-        print("缺少分阶段 Graph 开关，B5 将跳过")
+        print("缺少分阶段 Graph 开关，关 Graph 的测点（B5 与 C5 的一点）将跳过")
     if flags:
         print("PyTorch CUDA / 可用 / BF16", info["torch_cuda"])
     return info, ids, paths, tools, flags
@@ -493,7 +503,7 @@ def model_cmd(p, path, flags, output):
                    "--kv-cache-dtype", "auto", "--load-format", "safetensors",
                    "--batch-size", str(p.bs), "--input-len", str(p.length),
                    "--output-len", "64", "--run-name", p.name, "--result-filename", str(output)]
-    if p.section == "B5":
+    if not p.graph:
         if not set(DISABLE) <= flags:
             raise ValueError("此 SGLang 缺少 Graph 关闭参数")
         cmd += DISABLE
@@ -526,7 +536,7 @@ def wait_for_idle(ids):
         for uid in ids:
             card = cards.get(uid)
             if not card:
-                raise ValueError("选中的 H20 当前不可见，请检查设备分配")
+                raise ValueError(f"选中的 {GPU} 当前不可见，请检查设备分配")
             if card["ready"]:
                 continue
             info = f"CUDA {card['index']} 显存 {card['used']} MiB，利用率 {card['util']}%"
@@ -624,12 +634,14 @@ def attempt(p, model, flags, ids, folder, timeout):
     return result(output, p), dict(limits, graph_log=traces)
 
 
-REPEAT = ("B2_H20_8B_tp1_on_b1_l2048", "B3_H20_8B_tp1_on_b1_l2048")
+def repeat_names():
+    """B2 与 B3 的重复点 8B 1 × 2048，差值作为单次测量的噪声参考"""
+    return tuple(f"{s}_{GPU}_8B_tp1_on_b1_l2048" for s in ("B2", "B3"))
 
 
 def summarize(out, state, points):
     groups = {}
-    lines = ["# H20 实测进度", "", "耗时单位为 ms。Graph 上限取自启动日志：Decode 为捕获的最大 batch，"
+    lines = [f"# {GPU} 实测进度", "", "耗时单位为 ms。Graph 上限取自启动日志：Decode 为捕获的最大 batch，"
              "Prefill 为捕获的最大 token 数，“无”表示日志中没有捕获记录。", "",
              "| 计划 | 状态 | 实际 batch | Prefill | Decode 中位步长 | Graph 上限 Decode / Prefill | 说明 / 日志目录 |",
              "|---|---|---:|---:|---:|---|---|"]
@@ -642,7 +654,7 @@ def summarize(out, state, points):
                      f"{times[0]} | {times[1]} | {graph} | {item.get('reason','')} {item.get('folder','')} |")
         if r:
             groups.setdefault(points[name].key, []).append(json.dumps(r, allow_nan=False))
-    rows = [state.get(name, {}).get("row") for name in REPEAT]
+    rows = [state.get(name, {}).get("row") for name in repeat_names()]
     if all(rows):
         diff = [abs(rows[0][k] - rows[1][k]) / min(rows[0][k], rows[1][k]) * 100
                 for k in ("prefill_latency", "median_decode_latency")]
@@ -659,7 +671,7 @@ def run(args, out):
     sizes = sorted({p.size for p in points.values()}, key=list(MODELS).index)
     info, ids, paths, tools, flags = probe(args.models, sizes)
     if not ids:
-        raise RuntimeError("未找到空闲 H20，未执行任何压测")
+        raise RuntimeError(f"未找到空闲 {GPU}，未执行任何压测")
     jobs = {key: (n, cmd) for key, n, cmd in hardware(tools) if key[:2] in args.only}
     state = read(out / "state.json") if (out / "state.json").exists() else {}
     # Do not mix devices, model revisions, tool paths or software on resume.
@@ -690,7 +702,7 @@ def run(args, out):
         try:
             n = p.tp if p else jobs[name][0]
             if n > len(ids):
-                raise ValueError(f"需要 {n} 张空闲 H20")
+                raise ValueError(f"需要 {n} 张空闲 {GPU}")
             if p and (not flags or not paths[p.size]):
                 raise ValueError("缺少兼容的 SGLang / CUDA 环境或本地模型")
             if not p and None in jobs[name][1]:
@@ -711,7 +723,7 @@ def run(args, out):
                                           ids, folder, args.timeout)
                 item.update(row=row, **logged, status="完成" if row["batch_size"] == p.bs else "降级")
                 captured = [logged["decode_graph_max_bs"], logged["prefill_graph_max_tokens"]]
-                if p.section == "B5" and any(captured):
+                if not p.graph and any(captured):
                     item["reason"] = (item.get("reason", "") + " 日志显示仍捕获了 Graph，请核对").strip()
             else:
                 cmd = jobs[name][1]
@@ -748,7 +760,7 @@ def logged_graph_limits(state, points):
         if "decode_graph_max_bs" not in item:
             raise ValueError("结果来自旧版脚本，没有记录 Graph 上限。请按日志手动指定 --decode-max 和 --prefill-max")
         d, n = item["decode_graph_max_bs"], item["prefill_graph_max_tokens"]
-        if p.section == "B5":
+        if not p.graph:
             if d or n:
                 raise ValueError(f"{p.name} 关闭了 Graph，但日志显示仍有捕获，请核对")
             continue
@@ -814,6 +826,8 @@ def analyze(args, out):
     if not curves or not can_disable:
         print("校准工具缺少 curves 或 Graph 区分能力，未进行联合复检。请更换兼容版本")
         return 2
+    if any(p.section == "C5" for p in points):
+        print("C5 的 5 次运行用 calibrate5.py 拟合，见 README")
     if any(state.get(p.name, {}).get("status") not in ("完成", "降级") or
            not (out / (p.key + ".jsonl")).exists() for p in points if p.key not in special):
         print("测点未齐，保留转换结果，未进行联合复检")
@@ -832,7 +846,7 @@ def analyze(args, out):
         if not cfg.is_file():
             raise ValueError(f"缺少导出配置 {cfg}")
         cmd.extend(["--group", str(cfg), *paths])
-    report = samples / "curves-h20"
+    report = samples / f"curves-{GPU.lower()}"
     cmd += ["--graph-decode-max-bs", str(args.decode_max), "--graph-prefill-max-tokens",
             str(args.prefill_max), "--out", str(report)]
     save(samples / "curves-command.json", cmd)
@@ -851,6 +865,12 @@ def positive(value):
     return n
 
 
+def gpu_label(value):
+    if not re.fullmatch(r"[A-Za-z0-9]{2,16}", value):
+        raise argparse.ArgumentTypeError("GPU 型号只能含字母和数字，例如 H20、B300、H100")
+    return value
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -858,13 +878,15 @@ def main():
                         choices=["check", "plan", "download", "run", "analyze"])
     parser.add_argument("--allow-root", action="store_true",
                         help="仅在已获准的受控环境中，允许当前 root 用户执行本次操作，不会提权")
+    parser.add_argument("--gpu", type=gpu_label, default="H20",
+                        help="选卡用的 GPU 型号，按 nvidia-smi 名称中的独立词匹配，也用于测点命名；默认 H20")
     parser.add_argument("--models", type=Path, default=Path(os.getenv("H20_MODELS", "models")), help="模型父目录")
     parser.add_argument("--sizes", choices=MODELS, nargs="+", default=CORE,
                         help="只下载这些型号；默认 B1–B8 用的四款，B9 另需 30B-A3B，B10 另需 8B-FP8、32B-FP8")
     parser.add_argument("--out", type=Path, default=Path("results"), help="本地结果目录，可续跑")
     sections = ["A1", "A2"] + [f"B{i}" for i in range(1, 8)]
     parser.add_argument("--only", nargs="+", choices=sections + list(OPTIONAL), default=sections,
-                        help="实测分组；B8 长上下文、B9 MoE、B10 FP8 须显式指定")
+                        help="实测分组；B8 长上下文、B9 MoE、B10 FP8、C5 新卡 5 次运行须显式指定")
     parser.add_argument("--extra", action="store_true", help="增加 B1 batch 16 和 B6 batch 128")
     parser.add_argument("--timeout", type=positive, default=1800, help="每项超时秒数")
     parser.add_argument("--fit-script", type=Path, help="外部校准脚本")
@@ -872,6 +894,8 @@ def main():
     parser.add_argument("--decode-max", type=positive)
     parser.add_argument("--prefill-max", type=positive)
     args = parser.parse_args()
+    global GPU
+    GPU = args.gpu
     if args.action == "plan":
         for key, n, _ in hardware(dict.fromkeys(TOOLS)):
             if key[:2] in args.only:
@@ -883,7 +907,10 @@ def main():
     if args.action == "check":
         sizes = sorted({p.size for p in selected(args)}, key=list(MODELS).index)
         _, ids, paths, tools, flags = probe(args.models, sizes)
-        ok = len(ids) == 8 and all(paths.values()) and all(tools.values()) and set(DISABLE) <= flags
+        jobs = [(key, n) for key, n, _ in hardware(dict.fromkeys(TOOLS)) if key[:2] in args.only]
+        need = max([p.tp for p in selected(args)] + [8 if jobs else 0])
+        ok = (len(ids) >= need and all(paths.values()) and (all(tools.values()) or not jobs)
+              and set(DISABLE) <= flags)
         print("基础条件齐全" if ok else "部分条件缺失，run 只执行满足条件的项目")
         return 0 if ok else 2
     if os.geteuid() == 0:

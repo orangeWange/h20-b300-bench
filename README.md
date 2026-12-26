@@ -1,6 +1,6 @@
 # H20 单机实测
 
-在 Linux 上检查空闲 H20，运行 NCCL、带宽、BF16 矩阵乘和 SGLang 静态批次测试。当前版本只对 H20 启动负载。脚本自带中文进度、逐点日志和断点续跑。
+在 Linux 上检查空闲 H20，运行 NCCL、带宽、BF16 矩阵乘和 SGLang 静态批次测试。默认只对 H20 启动负载，`--gpu` 可换成其他型号（见"新卡 5 次运行校准"）。脚本自带中文进度、逐点日志和断点续跑。
 
 ## 可选：在独立数据盘部署 SGLang
 
@@ -115,6 +115,8 @@ python3 bench.py run --only B8 --out results-b8
 # MoE 与 FP8 补测：先下载三款模型（约 61 + 10 + 35 GB），再跑
 python3 bench.py download --sizes 30B-A3B 8B-FP8 32B-FP8
 python3 bench.py run --only B9 B10 --out results-b9-b10
+# 新卡只跑 5 次（见下文"新卡 5 次运行校准"），--gpu 指定型号
+python3 bench.py run --gpu B300 --only C5 --out results-c5
 # 全量加测 B1 batch 16 和 B6 各 TP 的 batch 128
 python3 bench.py run --extra --out results-extra
 # 测试脚本自身，不需要 GPU 和模型
@@ -135,6 +137,8 @@ python3 -B -m unittest -v
 | B9 | MoE 补测，须显式指定，共 14 点，Qwen3-30B-A3B（128 专家选 8）TP1：batch 1、2、4、8、16、32、64 输入 1024，batch 128、256 输入 256；batch 1 输入 128、512、2048、8192、16384。只用 TP1，避免 SGLang 的 TP 专家切分与仿真器的 EP 放置不一致。用于检验小 batch Decode 只读被选中专家权重。 |
 | B10 | FP8 补测，须显式指定，共 15 点，官方 128×128 块量化检查点：8B-FP8 TP1 与 B1、B2 同样的 batch 和输入长度（另加 1 × 16384）；32B-FP8 TP1、TP2 各跑 batch 1 和 32。用于定 FP8 有效算力，并与 BF16 结果对照。FlashInfer 首次运行时现场编译 FP8 块量化 GEMM，需要 nvidia-curand 的头文件。2026-12 之前装的环境缺这个包，B10 会报 `curand_kernel.h: No such file or directory`，换新版 setup_h20.py 后重跑 install 即可补齐，权重和其他包不动。 |
 
+| C5 | 新卡最少的 5 次运行，须显式指定，共 5 点、10 个样本：8B TP1 的 1 × 1024、64 × 1024、16 × 4096，8B 关 Graph 的 1 × 1024，32B TP2 的 1 × 1024。只需 8B、32B 两款模型和 2 张卡。配合 `calibrate5.py` 拟合 6 个硬件参数，见下文。 |
+
 A1、A2 所需的 nccl-tests、nvbandwidth 和 mamf-finder 可用 `tools/build_a1_a2.sh` 准备：它只读复用 setup_h20.py 虚拟环境里的 CUDA 13 编译器与 NCCL，另建小虚拟环境安装 cmake 和 nvml.h，三个工具均固定到具体提交，结束时打印 run 命令。H20 的实测数据与校准结果见 `data/h20/README.md`。
 
 B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.0 环境与支持 BF16 的 CUDA PyTorch。记录软件版本和可获取的源码提交，无法由发行包确定的提交显示 unknown。每点输出长度 64，显式使用 BF16（激活精度）和 safetensors，KV 使用 auto 跟随模型的基础精度。FP8 检查点的量化方式由模型配置决定，不另加参数。Graph 开表示按框架默认策略请求。脚本从启动日志解析实际捕获的 Decode 最大 batch、Prefill 最大 token 数和 KV 池容量 max_total_num_tokens，写入 state.json 和报告。显存类失败分为 KV 池不足（model_batch 跳过）、KV 池分配失败和 CUDA OOM 三种。默认上下文不足时，仅对 65536 输入使用进程内 YaRN 4 倍扩展至 131072，参数记录在 command.json。不会覆写模型配置。
@@ -143,10 +147,35 @@ B 组需要支持 `python3 -m sglang.benchmark.model_batch --help` 的 SGLang 1.
 
 ## 结果与安全边界
 
-- 依据 CUDA 驱动实际可见设备选择最多 8 张 H20。排除 MIG、已有计算进程、显存占用达到 1024 MiB、利用率非零或状态不明的卡。每个子进程启动前复查。检查无法替代调度器独占分配，未设置限制时可能用到全部空闲卡。
+- 依据 CUDA 驱动实际可见设备选择最多 8 张 `--gpu` 指定型号的卡（默认 H20，按 nvidia-smi 名称中的独立词匹配，`--gpu B300` 不会选中 B300A）。排除 MIG、已有计算进程、显存占用达到 1024 MiB、利用率非零或状态不明的卡。每个子进程启动前复查。检查无法替代调度器独占分配，未设置限制时可能用到全部空闲卡。
 - 测量期间为子进程设置 Hugging Face 和 Transformers 离线模式。这些环境变量不能替代网络隔离。外部依赖可能需要已批准的本地编译缓存。仅在可信环境下执行。
 - results/report.md 汇总进度与耗时。environment.json 记录检测环境，state.json 记录逐点状态、Graph 上限、KV 池容量与 Graph 日志摘录。子目录中保留原始输出、命令和日志。根目录 JSONL 按模型、TP、Graph 模式拆为最多 9 份。
 - 退出码 0 表示所选项目完成，2 表示条件不齐、缺测、降级或复检不完整，1 表示无法继续。单项失败不影响后续点。结果目录可能含机器信息和本地路径，请留在受控环境内，勿提交到公开仓库。
+
+## 新卡 5 次运行校准
+
+换一张卡（例如 B300）时，不必跑完整的 B1–B10。C5 的 5 次运行分别管住 6 个参数里的一部分：1 × 1024 的 Decode 定带宽和 Graph 开销，64 × 1024 的 Prefill 定算力，16 × 4096 的 Decode 定 KV 带宽，关 Graph 的一点定 CPU 启动开销，32B TP2 带上多卡。在 H20 上只用这 5 次拟合，其余 72 个样本留出误差 4.6%，88% 在 10% 以内（仿真器校准分支的新内核，不走 Graph 时 CPU 启动与 GPU 重叠；开销相加的旧内核是 5.2%、83%）。随机挑 5 次运行的中位误差是 8.0%，挑点比加点重要。
+
+**1. 在新卡上测。** `--gpu` 写 nvidia-smi 显示的型号里的那个词。环境要能跑 `python3 -m sglang.benchmark.model_batch`；setup_h20.py 固定的是 H20 那套 CUDA 13 与 SGLang 1.0.1 的包，别的卡要先确认这些包支持该架构。
+
+~~~bash
+python3 bench.py check --gpu B300 --only C5
+python3 bench.py run --gpu B300 --only C5 --out results-c5
+# 互联带宽：取 A1 大消息的 busbw（需要 8 卡和 all_reduce_perf）；没有就先用标称单向带宽的八成
+python3 bench.py run --gpu B300 --only A1 --out results-a1
+~~~
+
+**2. 在装有仿真器的机器上拟合。** 不需要 GPU，需要 numpy、scipy。`--step-cmd` 是仿真器的逐步计时程序（校准工具里的 rust_check，Cargo 指向仿真器的 core-rs），协议见 calibrate5.py 开头。`--peak-tflops`、`--peak-hbm` 填标称 BF16 稠密算力和 HBM 带宽，只用来定初值和范围。
+
+~~~bash
+python3 calibrate5.py results-c5 --step-cmd /path/to/rust_check --peak-tflops 2250 --peak-hbm 8000 --interconnect 700
+~~~
+
+- 每点的 Graph 上限取自该点的启动日志（state.json），不用手填。
+- 模型与 TP 的配置默认取 `data/h20/configs`，没有本卡的文件时借用 H20 同款配置，硬件参数整体换成拟合值。
+- 结果写在结果目录下的 calib5.json 和 calib5.md，可直接贴进仿真器的 `inference.hardware`。另给一个完整结果目录（如 B1–B8）作第二个参数，会多出一张留出检验表。
+- 某个参数测不准时可以 `--fix kv=4000` 之类固定住；落在范围边界的参数会在报告里标出。
+- 这组参数只覆盖 BF16 Dense；FP8、MoE 各自还要补测（B9、B10 的做法）。
 
 ## 可选的校准复检
 

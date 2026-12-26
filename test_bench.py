@@ -40,13 +40,13 @@ def fake_execute(cmd, folder, ids, timeout):
     name = get("--run-name")
     assert int(get("--tp-size")) == len(ids)
     assert get("--dtype") == "bfloat16" and get("--kv-cache-dtype") == "auto"
-    assert all(flag in cmd for flag in b.DISABLE) == name.startswith("B5")
+    assert all(flag in cmd for flag in b.DISABLE) == ("_off_" in name)
     assert ("--json-model-override-args" in cmd) == (get("--input-len") == "65536")
     if name == "B6_H20_32B_tp1_on_b32_l1024":
         return 0, "max_total_num_tokens=30000\nskipping (32, 1024, 64) due to max batch size limit"
     bs = int(get("--batch-size"))
     log = "max_total_num_tokens=480000\n"
-    if not name.startswith("B5"):
+    if "_off_" not in name:
         log += (f"Capture target decode CUDA graph end. bs=[1, 2, {bs}], elapsed=1.00 s\n"
                 "Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8,\n"
                 " 1024, 2048], avail mem=60.00 GB\n")
@@ -110,7 +110,14 @@ class Tests(unittest.TestCase):
         long = [p for p in b.plan(optional={"B8"}) if p.section == "B8"]
         self.assertEqual(len(long), 9)
         self.assertEqual(len({p.name for p in b.plan(True, {"B8"})}), 46)
-        self.assertEqual(len({p.name for p in b.plan(True, b.OPTIONAL)}), 75)
+        self.assertEqual(len({p.name for p in b.plan(True, b.OPTIONAL)}), 80)
+        calib = [p for p in b.plan(optional={"C5"}) if p.section == "C5"]
+        self.assertEqual([(p.size, p.tp, p.bs, p.length, p.graph) for p in calib],
+                         [("8B", 1, 1, 1024, True), ("8B", 1, 64, 1024, True), ("8B", 1, 16, 4096, True),
+                          ("8B", 1, 1, 1024, False), ("32B", 2, 1, 1024, True)])
+        self.assertEqual({p.key for p in calib}, {"H20_8B_tp1_on", "H20_8B_tp1_off", "H20_32B_tp2_on"})
+        self.assertEqual([p.name for p in points if not p.graph],
+                         [f"B5_H20_{s}_tp1_off_b{n}_l1024" for s in ("0.6B", "8B") for n in (1, 32)])
         moe = [p for p in b.plan(optional={"B9"}) if p.section == "B9"]
         fp8 = [p for p in b.plan(optional={"B10"}) if p.section == "B10"]
         self.assertEqual((len(moe), len(fp8)), (14, 15))
@@ -307,7 +314,11 @@ class Tests(unittest.TestCase):
 
     def test_missing_graph_controls(self):
         with self.assertRaises(ValueError):
-            b.model_cmd(b.Point("B5", "8B", 1, 1), self.models["8B"], {"--tp-size"}, self.out)
+            b.model_cmd(b.Point("B5", "8B", 1, 1, graph=False), self.models["8B"], {"--tp-size"}, self.out)
+        cmd = b.model_cmd(b.Point("C5", "8B", 1, 1, graph=False), self.models["8B"], self.flags, self.out)
+        self.assertTrue(set(b.DISABLE) <= set(cmd))
+        cmd = b.model_cmd(b.Point("C5", "8B", 1, 1), self.models["8B"], self.flags, self.out)
+        self.assertFalse(set(b.DISABLE) & set(cmd))
 
     def test_invalid_results(self):
         path = self.out / "row.jsonl"
@@ -330,6 +341,30 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 b.execute(["never"], self.out, ["GPU-1"], 5)
             pop.assert_not_called()
+
+    def test_other_gpu_model(self):
+        rows = [[f"GPU-{n}", name, "275000", "10", "0", "580", "Disabled"]
+                for n, name in enumerate(["NVIDIA B300 SXM6 AC", "NVIDIA H20", "NVIDIA B300A"])]
+        self.addCleanup(setattr, b, "GPU", b.GPU)
+        b.GPU = "B300"
+        with patch.object(b, "query", side_effect=[rows, []]), \
+                patch.object(b, "cuda_ids", return_value=["GPU-0", "GPU-1", "GPU-2"]):
+            self.assertEqual([c["uid"] for c in b.inspect_cards() if c["ready"]], ["GPU-0"])
+        self.assertEqual(b.Point("C5", "32B", 2, 1).name, "C5_B300_32B_tp2_on_b1_l1024")
+        self.assertEqual(b.repeat_names(), ("B2_B300_8B_tp1_on_b1_l2048", "B3_B300_8B_tp1_on_b1_l2048"))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.invoke(1000, "plan", "--gpu", "B300 SXM")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.invoke(1000, "plan", "--gpu", "B300", "--only", "C5")
+        self.assertIn("C5_B300_8B_tp1_off_b1_l1024", out.getvalue().splitlines())
+
+    def test_check_needs_only_the_cards_of_selected_points(self):
+        env = (*self.env[:1], ["a", "b"], self.models, dict.fromkeys(b.TOOLS), self.flags)
+        with patch.object(b, "probe", return_value=env), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.invoke(1000, "check", "--only", "C5"), 0)
+            self.assertEqual(self.invoke(1000, "check", "--only", "C5", "A2"), 2)
+            self.assertEqual(self.invoke(1000, "check", "--only", "B6"), 2)
 
     def test_short_gpu_cooldown(self):
         card = dict(uid="GPU-A", index=0, ready=False, active=False, used="20", util="15")
